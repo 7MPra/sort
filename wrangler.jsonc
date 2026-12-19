@@ -1,0 +1,13 @@
+{
+  "name": "sort-7m-plus",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "."
+  },
+  "routes": [
+    {
+      "pattern": "sort.7m.plus",
+      "custom_domain": true
+    }
+  ]
+}

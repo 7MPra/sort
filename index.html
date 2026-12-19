@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#E5E5E5" />
+  <title>SORT</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Outfit:wght@500;600;700;800&family=Zen+Kaku+Gothic+New:wght@500;700&display=swap" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="page-shell">
+    <!-- 左〜中央：主役ステージ塊 -->
+    <main class="stage-area">
+      <div class="stage-top">
+        <div class="title-block">
+          <h1 class="app-title">SORT</h1>
+          <div class="meta-line">
+            <span id="badgeResolution">1280×720</span>
+            <span id="badgeFps">60FPS</span>
+            <span id="badgeSlices">48 SLICES</span>
+            <span id="badgeAlgo">QUICK</span>
+          </div>
+        </div>
+
+        <div class="structure-strip" aria-hidden="true">
+          <canvas id="structureCanvas" width="320" height="44"></canvas>
+        </div>
+      </div>
+
+      <div class="canvas-stage is-empty" id="canvasWrapper">
+        <canvas id="mainCanvas" width="1280" height="720"></canvas>
+        <div class="export-overlay hidden" id="exportProgressOverlay">
+          <canvas id="exportSortCanvas" width="640" height="220"></canvas>
+          <div class="export-progress-meta">
+            <span id="exportProgressPct" class="export-pct">0%</span>
+          </div>
+        </div>
+        <div class="drop-overlay hidden" id="canvasDropOverlay">
+          ここにドロップ
+        </div>
+      </div>
+
+      <div class="progress-track">
+        <div class="progress-fill" id="progressFill"></div>
+      </div>
+
+      <div class="transport-row">
+        <div class="transport-actions">
+          <button id="btnPlayPause" class="btn btn-ink" type="button" disabled>再生</button>
+          <button id="btnReset" class="btn btn-flat" type="button" disabled>最初から</button>
+          <button id="btnShuffle" class="btn btn-flat" type="button">シャッフル</button>
+        </div>
+        <div class="transport-export">
+          <button id="btnExport" class="btn btn-accent" type="button" disabled>動画を書き出す</button>
+        </div>
+      </div>
+
+      <div class="telemetry-row">
+        <span class="phase-label" id="phasePill"></span>
+        <span class="stat-text" id="statText"></span>
+      </div>
+
+      <section class="export-result hidden" id="exportCard">
+        <div class="export-head">
+          <p id="exportMeta" class="muted-note"></p>
+          <div class="export-actions">
+            <a id="btnDownloadVideo" class="btn btn-ink" download="sort.mp4">動画を保存</a>
+            <button id="btnCloseExport" class="btn btn-flat" type="button">閉じる</button>
+          </div>
+        </div>
+        <video id="exportPreviewVideo" controls playsinline></video>
+      </section>
+    </main>
+
+    <!-- 右：コントロール群 -->
+    <aside class="controls-column">
+      <nav class="tab-nav" role="tablist">
+        <button class="tab-btn is-active" type="button" role="tab" aria-selected="true" data-tab="basic">基本</button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="detail">詳細</button>
+      </nav>
+
+      <!-- 基本 -->
+      <div class="tab-pane is-active" id="tab-basic" role="tabpanel">
+        <div class="control-group">
+          <div class="surface-drop" id="imageDropzone" tabindex="0" role="button" aria-label="画像・動画を選ぶ">
+            <input type="file" id="imageInput" accept="image/*,video/*" hidden />
+            <div class="drop-primary" id="imageFileName">画像・動画を選ぶ</div>
+          </div>
+
+          <div id="videoStartSection" class="sub-group hidden">
+            <canvas id="videoTimelineCanvas" width="340" height="38"></canvas>
+            <div class="grid-3-equal">
+              <div class="field">
+                <label for="videoStartNumber">開始</label>
+                <input type="number" id="videoStartNumber" min="0" step="0.05" value="0.00" />
+              </div>
+              <div class="field">
+                <label for="videoEndNumber">終了</label>
+                <input type="number" id="videoEndNumber" min="0.1" step="0.05" value="0.00" />
+              </div>
+              <div class="field">
+                <label for="videoDurationNumber">再生時間</label>
+                <input type="number" id="videoDurationNumber" min="0.1" step="0.1" value="0.00" />
+              </div>
+            </div>
+          </div>
+
+          <label class="toggle-row">
+            <input type="checkbox" id="switchAfterSortCheck" />
+            <span class="toggle-box" aria-hidden="true"></span>
+            <span class="toggle-text">完了時に別メディアへ切替</span>
+          </label>
+
+          <div id="afterMediaSection" class="sub-group hidden">
+            <div class="surface-drop" id="afterMediaDropzone" tabindex="0" role="button" aria-label="切替先を選ぶ">
+              <input type="file" id="afterMediaInput" accept="image/*,video/*" hidden />
+              <div class="drop-primary" id="afterMediaFileName">切替先を選ぶ</div>
+            </div>
+
+            <div id="afterVideoTimelineSection" class="after-video-group hidden">
+              <canvas id="afterVideoTimelineCanvas" width="340" height="38"></canvas>
+              <div class="grid-3-equal">
+                <div class="field">
+                  <label for="afterVideoStartNumber">開始</label>
+                  <input type="number" id="afterVideoStartNumber" min="0" step="0.05" value="0.00" />
+                </div>
+                <div class="field">
+                  <label for="afterVideoEndNumber">終了</label>
+                  <input type="number" id="afterVideoEndNumber" min="0.1" step="0.05" value="0.00" />
+                </div>
+                <div class="field">
+                  <label for="afterVideoDurationNumber">再生時間</label>
+                  <input type="number" id="afterVideoDurationNumber" min="0.1" step="0.1" value="0.00" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="field">
+            <label for="algorithmSelect">アルゴリズム</label>
+            <select id="algorithmSelect"></select>
+          </div>
+
+          <div class="field">
+            <div class="label-pair">
+              <label for="sliceCountRange">スライス数</label>
+              <input type="number" id="sliceCountNumber" class="num-compact" min="2" max="512" value="48" />
+            </div>
+            <input type="range" id="sliceCountRange" min="2" max="256" value="48" />
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="surface-drop" id="audioDropzone" tabindex="0" role="button" aria-label="音声を選ぶ">
+            <input type="file" id="audioInput" accept="audio/*,video/*" hidden />
+            <div class="drop-primary" id="audioFileName">音声を選ぶ</div>
+          </div>
+
+          <div id="audioLoadedSection" class="sub-group hidden">
+            <div class="waveform-wrap">
+              <canvas id="waveformCanvas" width="340" height="54"></canvas>
+              <div class="group-head">
+                <span id="audioDurationInfo" class="muted-note"></span>
+                <div class="inline-links">
+                  <button id="btnPreviewAudio" class="link-action" type="button">試し聴き</button>
+                  <button id="btnClearAudio" class="link-action" type="button">解除</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label for="trimStartInput">開始</label>
+                <input type="number" id="trimStartInput" min="0" step="0.05" value="0" />
+              </div>
+              <div class="field">
+                <label for="trimEndInput">終了</label>
+                <input type="number" id="trimEndInput" min="0.05" step="0.05" value="1" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="slicePlayModeSelect">切り抜き長</label>
+              <select id="slicePlayModeSelect">
+                <option value="auto" selected>自動</option>
+                <option value="exact">セル長そのまま</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="soundModeSelect">音源</label>
+              <select id="soundModeSelect">
+                <option value="sample" disabled>音声ファイル</option>
+                <option value="square" selected>矩形波</option>
+                <option value="none">無音</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="label-pair">
+                <label for="volumeSlider">音量</label>
+                <span class="num-readout" id="volumeValue">75%</span>
+              </div>
+              <input type="range" id="volumeSlider" min="0" max="100" value="75" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 詳細 -->
+      <div class="tab-pane" id="tab-detail" role="tabpanel">
+        <div class="control-group">
+          <div class="field">
+            <label for="resolutionPresetSelect">解像度</label>
+            <select id="resolutionPresetSelect">
+              <option value="1280x720" selected>1280×720 (16:9)</option>
+              <option value="1920x1080">1920×1080 (16:9)</option>
+              <option value="854x480">854×480 (16:9)</option>
+              <option value="720x1280">720×1280 (9:16)</option>
+              <option value="1080x1920">1080×1920 (9:16)</option>
+              <option value="720x720">720×720 (1:1)</option>
+              <option value="custom">カスタム</option>
+            </select>
+          </div>
+
+          <div class="grid-3">
+            <div class="field">
+              <label for="widthInput">幅</label>
+              <input type="number" id="widthInput" min="160" max="3840" step="2" value="1280" />
+            </div>
+            <div class="field">
+              <label for="heightInput">高さ</label>
+              <input type="number" id="heightInput" min="160" max="2160" step="2" value="720" />
+            </div>
+            <div class="field">
+              <label for="fpsSelect">FPS</label>
+              <select id="fpsSelect">
+                <option value="60" selected>60</option>
+                <option value="30">30</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="imageFitSelect">フィット</label>
+              <select id="imageFitSelect">
+                <option value="stretch" selected>引き伸ばし</option>
+                <option value="cover">トリミング</option>
+                <option value="contain">収める</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="exportFormatSelect">形式</label>
+              <select id="exportFormatSelect">
+                <option value="mp4" selected>MP4</option>
+                <option value="webm">WebM</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="grid-2">
+            <div class="field">
+              <label for="shufflePatternSelect">シャッフル</label>
+              <select id="shufflePatternSelect">
+                <option value="random" selected>ランダム</option>
+                <option value="reverse">逆順</option>
+                <option value="nearly">ほぼ整列</option>
+                <option value="sawtooth">ノコギリ波</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="speedModeSelect">速度</label>
+              <select id="speedModeSelect">
+                <option value="duration" selected>目標時間</option>
+                <option value="steps">ステップ/秒</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field" id="targetDurationField">
+            <div class="label-pair">
+              <label for="targetDurationSlider">ソート時間</label>
+              <span class="num-readout"><span id="targetDurationValue">7.0</span>s</span>
+            </div>
+            <input type="range" id="targetDurationSlider" min="1.5" max="30" step="0.5" value="7" />
+          </div>
+
+          <div class="field hidden" id="stepsPerSecField">
+            <div class="label-pair">
+              <label for="stepsPerSecSlider">ステップ/秒</label>
+              <span class="num-readout"><span id="stepsPerSecValue">120</span></span>
+            </div>
+            <input type="range" id="stepsPerSecSlider" min="5" max="1500" step="5" value="120" />
+          </div>
+
+          <div class="field">
+            <div class="label-pair">
+              <label for="sweepDurationSlider">完了スイープ</label>
+              <span class="num-readout"><span id="sweepDurationValue">1.6</span>s</span>
+            </div>
+            <input type="range" id="sweepDurationSlider" min="0.4" max="8" step="0.1" value="1.6" />
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="introDelayInput">開始前の間</label>
+              <input type="number" id="introDelayInput" min="0" max="5" step="0.1" value="0.5" />
+            </div>
+            <div class="field">
+              <label for="outroDelayInput">完了後の余韻</label>
+              <input type="number" id="outroDelayInput" min="0" max="5" step="0.1" value="0.9" />
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="label-pair">
+              <label for="highlightOpacitySlider">ハイライト濃さ</label>
+              <span class="num-readout"><span id="highlightOpacityValue">50</span>%</span>
+            </div>
+            <input type="range" id="highlightOpacitySlider" min="15" max="90" value="50" />
+          </div>
+
+          <label class="toggle-row">
+            <input type="checkbox" id="includeCompareCheck" checked />
+            <span class="toggle-box" aria-hidden="true"></span>
+            <span class="toggle-text">比較ステップ</span>
+          </label>
+          <label class="toggle-row">
+            <input type="checkbox" id="syncSweepAudioCheck" checked />
+            <span class="toggle-box" aria-hidden="true"></span>
+            <span class="toggle-text">音声長にスイープを合わせる</span>
+          </label>
+          <label class="toggle-row">
+            <input type="checkbox" id="showGridCheck" />
+            <span class="toggle-box" aria-hidden="true"></span>
+            <span class="toggle-text">スライス境界線</span>
+          </label>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="algorithms.js"></script>
+  <script src="audio.js"></script>
+  <script src="exporter.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

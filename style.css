@@ -1,0 +1,909 @@
+:root {
+  --paper: #E5E5E5;
+  --surface-mid: #D6D6D6;
+  --surface-white: #FFFFFF;
+  --ink: #282828;
+  --ink-deep: #111111;
+  --ink-muted: #666666;
+  --accent: #E62B1E;
+
+  --font-display: 'Outfit', 'Helvetica Neue', sans-serif;
+  --font-cond: 'Barlow Condensed', 'Outfit', sans-serif;
+  --font-jp: 'Zen Kaku Gothic New', 'Hiragino Sans', sans-serif;
+  --font-body: 'Outfit', 'Zen Kaku Gothic New', sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  background: var(--paper);
+  color: var(--ink-deep);
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* ==========================================================================
+   非対称 2 軸レイアウト（Mass & Void）
+   全幅ヘッダー・カード枠・仕切り線なし。軸と余白距離で構造化。
+   ========================================================================== */
+.page-shell {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  column-gap: clamp(32px, 5vw, 72px);
+  row-gap: 32px;
+  min-height: 100vh;
+  padding: clamp(24px, 3.6vw, 48px) clamp(24px, 4vw, 56px) 56px;
+  max-width: 1580px;
+  margin: 0 auto;
+  align-items: start;
+  overflow: clip;
+}
+
+/* ==========================================================================
+   左：主役ステージ塊（Mass）
+   ========================================================================== */
+.stage-area {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding-bottom: 56px;
+}
+
+.stage-top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px;
+  margin-bottom: 18px;
+}
+
+.title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.app-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(32px, 3.6vw, 46px);
+  font-weight: 700;
+  line-height: 0.92;
+  letter-spacing: -0.02em;
+  color: var(--ink-deep);
+}
+
+.meta-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 局所オーバーライド④：構造の主役化（リアルタイム配列順列スリット） */
+.structure-strip {
+  flex: 0 1 340px;
+  min-width: 140px;
+  display: flex;
+  align-items: flex-end;
+}
+
+#structureCanvas {
+  display: block;
+  width: 100%;
+  height: 44px;
+}
+
+/* 映像プレビュー面（余計な枠・影なしの完全フラット墨面） */
+.canvas-stage {
+  position: relative;
+  background: var(--ink-deep);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 280px;
+}
+
+.canvas-stage.is-empty {
+  cursor: pointer;
+}
+
+#mainCanvas {
+  display: block;
+  max-width: 100%;
+  max-height: 64vh;
+  width: auto;
+  height: auto;
+  background: var(--ink-deep);
+}
+
+/* オフライン書き出し進捗オーバーレイ（ソートアルゴリズムで進捗を表示） */
+.export-overlay {
+  position: absolute;
+  inset: 0;
+  background: var(--ink-deep);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(10px, 2.5vw, 20px);
+  padding: clamp(14px, 4vw, 32px);
+}
+
+#exportSortCanvas {
+  display: block;
+  width: min(100%, 640px);
+  max-height: 62%;
+  height: auto;
+  aspect-ratio: 640 / 220;
+}
+
+.export-progress-meta {
+  width: min(100%, 640px);
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+}
+
+.export-pct {
+  font-family: var(--font-cond);
+  font-size: clamp(28px, 5vw, 60px);
+  font-weight: 800;
+  line-height: 0.9;
+  letter-spacing: -0.02em;
+  color: var(--surface-white);
+  font-variant-numeric: tabular-nums;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(17, 17, 17, 0.88);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-jp);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--surface-white);
+  pointer-events: none;
+}
+
+/* 進捗ライン（キャンバス直下に密着する 4px フラット面） */
+.progress-track {
+  width: 100%;
+  height: 4px;
+  background: var(--surface-mid);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--ink-deep);
+  transition: width 0.05s linear;
+}
+
+.progress-fill.is-recording {
+  background: var(--accent);
+}
+
+/* トランスポート操作行 */
+.transport-row {
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+.transport-actions {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.transport-export {
+  display: flex;
+  align-items: stretch;
+}
+
+/* ステータス行 */
+.telemetry-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+.phase-label {
+  font-family: var(--font-jp);
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--ink-deep);
+  letter-spacing: 0.02em;
+}
+
+.phase-label.recording {
+  color: var(--accent);
+}
+
+.stat-text {
+  font-family: var(--font-body);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 書き出し完了プレビュー（枠線なし・純白フラット面） */
+.export-result {
+  margin-top: 32px;
+  background: var(--surface-white);
+  padding: 20px;
+}
+
+.export-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+
+.export-title {
+  margin: 0 0 4px;
+  font-family: var(--font-jp);
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--ink-deep);
+}
+
+.export-actions {
+  display: flex;
+  gap: 6px;
+}
+
+#exportPreviewVideo {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  background: var(--ink-deep);
+}
+
+/* ==========================================================================
+   ボタン（枠線なし完全フラット色面・0px鋭角）
+   ========================================================================== */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 11px 20px;
+  border: none;
+  border-radius: 0;
+  font-family: var(--font-jp);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background-color 0.12s, color 0.12s, opacity 0.12s;
+  user-select: none;
+}
+
+.btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.btn-ink {
+  background: var(--ink-deep);
+  color: var(--surface-white);
+  min-width: 96px;
+}
+
+.btn-ink:hover:not(:disabled) {
+  background: var(--ink);
+}
+
+.btn-flat {
+  background: var(--surface-mid);
+  color: var(--ink-deep);
+}
+
+.btn-flat:hover:not(:disabled) {
+  background: var(--ink);
+  color: var(--surface-white);
+}
+
+.btn-accent {
+  background: var(--accent);
+  color: var(--surface-white);
+  padding: 11px 24px;
+}
+
+.btn-accent:hover:not(:disabled) {
+  background: var(--ink-deep);
+}
+
+/* ==========================================================================
+   右：枠線なし・タブ軸組版コントロール群
+   カード囲み・仕切り線なし。色面・整列軸・余白距離で構造化。
+   ========================================================================== */
+.controls-column {
+  display: flex;
+  flex-direction: column;
+  padding-top: 6px;
+  transition: opacity 0.18s;
+}
+
+.controls-column.recording-locked {
+  opacity: 0.38;
+  pointer-events: none;
+}
+
+/* タブナビ（端から端までの線なし・選択中は太黒字＋幅一致の下バーのみ） */
+.tab-nav {
+  display: flex;
+  align-items: baseline;
+  gap: 24px;
+  margin-bottom: 28px;
+}
+
+.tab-btn {
+  position: relative;
+  background: transparent;
+  border: none;
+  padding: 0 0 8px;
+  font-family: var(--font-jp);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition: color 0.12s;
+}
+
+.tab-btn:hover {
+  color: var(--ink-deep);
+}
+
+.tab-btn.is-active {
+  color: var(--ink-deep);
+}
+
+.tab-btn.is-active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--ink-deep);
+}
+
+.tab-pane {
+  display: none;
+  flex-direction: column;
+  gap: 30px;
+}
+
+.tab-pane.is-active {
+  display: flex;
+}
+
+.control-group {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sub-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  background: var(--surface-mid);
+}
+
+.group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.group-label {
+  font-family: var(--font-jp);
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--ink-deep);
+  letter-spacing: 0.02em;
+}
+
+.inline-links {
+  display: flex;
+  gap: 14px;
+}
+
+.link-action {
+  background: none;
+  border: none;
+  padding: 0;
+  font-family: var(--font-jp);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+}
+
+.link-action:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+.link-action:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+  text-decoration: none;
+}
+
+/* フラット色面ドロップゾーン（破線ボーダー廃止） */
+.surface-drop {
+  background: var(--surface-white);
+  padding: 14px 16px;
+  cursor: pointer;
+  transition: background-color 0.12s, color 0.12s;
+}
+
+.surface-drop:hover,
+.surface-drop.dragover {
+  background: var(--ink-deep);
+  color: var(--surface-white);
+}
+
+.surface-drop:hover .drop-sub,
+.surface-drop.dragover .drop-sub {
+  color: #B5B5B5;
+}
+
+.drop-primary {
+  font-family: var(--font-jp);
+  font-size: 13px;
+  font-weight: 700;
+  word-break: break-all;
+}
+
+.drop-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+/* 波形コンテナ（枠なしフラット） */
+.waveform-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#waveformCanvas,
+#videoTimelineCanvas,
+#afterVideoTimelineCanvas {
+  display: block;
+  width: 100%;
+  height: 58px;
+  background: var(--surface-mid);
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+
+#videoTimelineCanvas,
+#afterVideoTimelineCanvas {
+  height: 38px;
+  background: var(--paper);
+}
+
+.after-video-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.muted-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+/* フィールド組版 */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.field label {
+  font-family: var(--font-jp);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.label-pair {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.num-readout {
+  font-family: var(--font-cond);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--ink-deep);
+  font-variant-numeric: tabular-nums;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.grid-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 78px;
+  gap: 8px;
+}
+
+.grid-3-equal {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+/* 入力フォーム（枠線ではなく純白フラット面、フォーカス時のみ下辺黒ライン） */
+select,
+input[type="number"] {
+  width: 100%;
+  height: 36px;
+  background: var(--surface-white);
+  color: var(--ink-deep);
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 0 10px;
+  font-family: var(--font-body);
+  font-size: 13px;
+  font-weight: 600;
+  outline: none;
+  transition: border-color 0.12s, background-color 0.12s;
+  font-variant-numeric: tabular-nums;
+}
+
+select:focus,
+input[type="number"]:focus {
+  border-bottom-color: var(--ink-deep);
+}
+
+.num-compact {
+  width: 68px !important;
+  height: 28px !important;
+  padding: 0 8px !important;
+  text-align: right;
+  font-family: var(--font-cond) !important;
+  font-size: 17px !important;
+  font-weight: 700 !important;
+}
+
+/* カスタムフラットレンジスライダー */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 20px;
+  background: transparent;
+  cursor: pointer;
+  margin: 0;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 3px;
+  background: var(--ink);
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 18px;
+  background: var(--ink-deep);
+  border: none;
+  border-radius: 0;
+  margin-top: -7.5px;
+  transition: background-color 0.1s;
+}
+
+input[type="range"]:hover::-webkit-slider-thumb {
+  background: var(--accent);
+}
+
+input[type="range"]::-moz-range-track {
+  height: 3px;
+  background: var(--ink);
+  border: none;
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 12px;
+  height: 18px;
+  background: var(--ink-deep);
+  border: none;
+  border-radius: 0;
+}
+
+/* カスタム矩形トグル（標準チェックボックスを排除） */
+.toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 0;
+}
+
+.toggle-row input[type="checkbox"] {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.toggle-box {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  background: var(--surface-white);
+  position: relative;
+  transition: background-color 0.1s;
+}
+
+.toggle-row input[type="checkbox"]:checked + .toggle-box {
+  background: var(--ink-deep);
+}
+
+.toggle-row input[type="checkbox"]:checked + .toggle-box::after {
+  content: '';
+  position: absolute;
+  inset: 4px;
+  background: var(--surface-white);
+}
+
+.toggle-row input[type="checkbox"]:focus-visible + .toggle-box {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.toggle-text {
+  font-family: var(--font-jp);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-deep);
+}
+
+/* ==========================================================================
+   レスポンシブ（タブレット・スマートフォン最適化）
+   ========================================================================== */
+@media (max-width: 1020px) {
+  .page-shell {
+    grid-template-columns: 1fr;
+    min-height: auto;
+    row-gap: 24px;
+    padding: 20px 20px calc(56px + env(safe-area-inset-bottom));
+  }
+
+  .stage-area {
+    padding-bottom: 0;
+  }
+
+  #mainCanvas {
+    max-height: 50svh;
+  }
+}
+
+@media (max-width: 640px) {
+  .page-shell {
+    padding: 16px 14px calc(48px + env(safe-area-inset-bottom));
+    row-gap: 22px;
+  }
+
+  .stage-top {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  .app-title {
+    font-size: 32px;
+  }
+
+  .meta-line {
+    gap: 12px;
+    font-size: 11px;
+  }
+
+  .structure-strip {
+    width: 100%;
+    flex: none;
+  }
+
+  #structureCanvas {
+    height: 28px;
+  }
+
+  .canvas-stage {
+    min-height: 196px;
+  }
+
+  #mainCanvas {
+    max-height: 44svh;
+  }
+
+  .transport-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .transport-actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .transport-export {
+    width: 100%;
+  }
+
+  .transport-export .btn {
+    width: 100%;
+  }
+
+  .btn {
+    min-height: 44px;
+    padding: 10px 10px;
+    font-size: 13px;
+    min-width: 0;
+  }
+
+  .telemetry-row {
+    margin-top: 10px;
+    gap: 8px;
+  }
+
+  .tab-nav {
+    gap: 20px;
+    margin-bottom: 20px;
+  }
+
+  .tab-btn {
+    min-height: 38px;
+    font-size: 15px;
+  }
+
+  .tab-pane {
+    gap: 22px;
+  }
+
+  .surface-drop {
+    padding: 15px 16px;
+    min-height: 48px;
+    display: flex;
+    align-items: center;
+  }
+
+  /* iOS Safari の自動ズームを防ぐため 16px に統一＋押しやすい高さ */
+  select,
+  input[type="number"] {
+    font-size: 16px;
+    height: 42px;
+    padding: 0 10px;
+  }
+
+  .num-compact {
+    width: 74px !important;
+    height: 34px !important;
+    font-size: 16px !important;
+  }
+
+  /* 指で掴みやすいスライダー＆タイムライン・波形 */
+  input[type="range"] {
+    height: 32px;
+  }
+
+  input[type="range"]::-webkit-slider-thumb {
+    width: 18px;
+    height: 26px;
+    margin-top: -11.5px;
+  }
+
+  input[type="range"]::-moz-range-thumb {
+    width: 18px;
+    height: 26px;
+  }
+
+  #waveformCanvas {
+    height: 68px;
+  }
+
+  #videoTimelineCanvas,
+  #afterVideoTimelineCanvas {
+    height: 48px;
+  }
+
+  .toggle-row {
+    min-height: 36px;
+    gap: 12px;
+  }
+
+  .toggle-box {
+    width: 18px;
+    height: 18px;
+  }
+
+  .toggle-text {
+    font-size: 13px;
+  }
+
+  .grid-2 {
+    gap: 8px;
+  }
+
+  .grid-3,
+  .grid-3-equal {
+    gap: 6px;
+  }
+
+  .export-result {
+    margin-top: 20px;
+    padding: 14px;
+  }
+
+  .export-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr auto;
+  }
+}

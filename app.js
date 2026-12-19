@@ -1,0 +1,2569 @@
+(function () {
+  'use strict';
+
+  const { ALGORITHMS, createInitialArray, generateSortSteps, isSorted } = window.SortAlgorithms;
+  const soundEngine = new window.SoundEngine();
+
+  // DOM Elements
+  const controlsColumn = document.querySelector('.controls-column');
+  const mainCanvas = document.getElementById('mainCanvas');
+  const mainCtx = mainCanvas.getContext('2d', { alpha: false });
+  const canvasWrapper = document.getElementById('canvasWrapper');
+  const canvasDropOverlay = document.getElementById('canvasDropOverlay');
+  const exportProgressOverlay = document.getElementById('exportProgressOverlay');
+  const exportSortCanvas = document.getElementById('exportSortCanvas');
+  const exportSortCtx = exportSortCanvas ? exportSortCanvas.getContext('2d') : null;
+  const exportProgressPct = document.getElementById('exportProgressPct');
+
+  const badgeResolution = document.getElementById('badgeResolution');
+  const badgeFps = document.getElementById('badgeFps');
+  const badgeSlices = document.getElementById('badgeSlices');
+  const badgeAlgo = document.getElementById('badgeAlgo');
+  const structureCanvas = document.getElementById('structureCanvas');
+  const structureCtx = structureCanvas ? structureCanvas.getContext('2d') : null;
+  const tabButtons = Array.from(document.querySelectorAll('.tab-btn'));
+  const tabPanes = Array.from(document.querySelectorAll('.tab-pane'));
+
+  const phasePill = document.getElementById('phasePill');
+  const statText = document.getElementById('statText');
+  const progressFill = document.getElementById('progressFill');
+
+  const btnPlayPause = document.getElementById('btnPlayPause');
+  const btnReset = document.getElementById('btnReset');
+  const btnShuffle = document.getElementById('btnShuffle');
+  const btnExport = document.getElementById('btnExport');
+
+  const exportCard = document.getElementById('exportCard');
+  const exportMeta = document.getElementById('exportMeta');
+  const btnDownloadVideo = document.getElementById('btnDownloadVideo');
+  const btnCloseExport = document.getElementById('btnCloseExport');
+  const exportPreviewVideo = document.getElementById('exportPreviewVideo');
+
+  // Image / Video controls
+  const imageDropzone = document.getElementById('imageDropzone');
+  const imageInput = document.getElementById('imageInput');
+  const imageFileName = document.getElementById('imageFileName');
+  const videoStartSection = document.getElementById('videoStartSection');
+  const videoTimelineCanvas = document.getElementById('videoTimelineCanvas');
+  const videoTimelineCtx = videoTimelineCanvas ? videoTimelineCanvas.getContext('2d') : null;
+  const videoStartNumber = document.getElementById('videoStartNumber');
+  const videoEndNumber = document.getElementById('videoEndNumber');
+  const videoDurationNumber = document.getElementById('videoDurationNumber');
+  const switchAfterSortCheck = document.getElementById('switchAfterSortCheck');
+  const afterMediaSection = document.getElementById('afterMediaSection');
+  const afterMediaDropzone = document.getElementById('afterMediaDropzone');
+  const afterMediaInput = document.getElementById('afterMediaInput');
+  const afterMediaFileName = document.getElementById('afterMediaFileName');
+  const afterVideoTimelineSection = document.getElementById('afterVideoTimelineSection');
+  const afterVideoTimelineCanvas = document.getElementById('afterVideoTimelineCanvas');
+  const afterVideoTimelineCtx = afterVideoTimelineCanvas ? afterVideoTimelineCanvas.getContext('2d') : null;
+  const afterVideoStartNumber = document.getElementById('afterVideoStartNumber');
+  const afterVideoEndNumber = document.getElementById('afterVideoEndNumber');
+  const afterVideoDurationNumber = document.getElementById('afterVideoDurationNumber');
+  const imageFitSelect = document.getElementById('imageFitSelect');
+
+  // Audio controls
+  const audioDropzone = document.getElementById('audioDropzone');
+  const audioInput = document.getElementById('audioInput');
+  const audioFileName = document.getElementById('audioFileName');
+  const waveformCanvas = document.getElementById('waveformCanvas');
+  const audioDurationInfo = document.getElementById('audioDurationInfo');
+  const btnPreviewAudio = document.getElementById('btnPreviewAudio');
+  const btnClearAudio = document.getElementById('btnClearAudio');
+  const audioLoadedSection = document.getElementById('audioLoadedSection');
+  const trimStartInput = document.getElementById('trimStartInput');
+  const trimEndInput = document.getElementById('trimEndInput');
+  const slicePlayModeSelect = document.getElementById('slicePlayModeSelect');
+  const soundModeSelect = document.getElementById('soundModeSelect');
+  const volumeSlider = document.getElementById('volumeSlider');
+  const volumeValue = document.getElementById('volumeValue');
+
+  // Sort controls
+  const algorithmSelect = document.getElementById('algorithmSelect');
+  const sliceCountRange = document.getElementById('sliceCountRange');
+  const sliceCountNumber = document.getElementById('sliceCountNumber');
+  const shufflePatternSelect = document.getElementById('shufflePatternSelect');
+  const speedModeSelect = document.getElementById('speedModeSelect');
+  const targetDurationField = document.getElementById('targetDurationField');
+  const targetDurationSlider = document.getElementById('targetDurationSlider');
+  const targetDurationValue = document.getElementById('targetDurationValue');
+  const stepsPerSecField = document.getElementById('stepsPerSecField');
+  const stepsPerSecSlider = document.getElementById('stepsPerSecSlider');
+  const stepsPerSecValue = document.getElementById('stepsPerSecValue');
+  const includeCompareCheck = document.getElementById('includeCompareCheck');
+  const sweepDurationSlider = document.getElementById('sweepDurationSlider');
+  const sweepDurationValue = document.getElementById('sweepDurationValue');
+  const syncSweepAudioCheck = document.getElementById('syncSweepAudioCheck');
+
+  // Output controls
+  const resolutionPresetSelect = document.getElementById('resolutionPresetSelect');
+  const widthInput = document.getElementById('widthInput');
+  const heightInput = document.getElementById('heightInput');
+  const fpsSelect = document.getElementById('fpsSelect');
+  const introDelayInput = document.getElementById('introDelayInput');
+  const outroDelayInput = document.getElementById('outroDelayInput');
+  const highlightOpacitySlider = document.getElementById('highlightOpacitySlider');
+  const highlightOpacityValue = document.getElementById('highlightOpacityValue');
+  const exportFormatSelect = document.getElementById('exportFormatSelect');
+  const showGridCheck = document.getElementById('showGridCheck');
+
+  // Offscreen canvases holding the stretched/fitted source & post-sort media at output resolution
+  const preparedCanvas = document.createElement('canvas');
+  const preparedCtx = preparedCanvas.getContext('2d', { alpha: false });
+  const afterPreparedCanvas = document.createElement('canvas');
+  const afterPreparedCtx = afterPreparedCanvas.getContext('2d', { alpha: false });
+
+  // App state
+  const state = {
+    width: 1280,
+    height: 720,
+    fps: 60,
+    sliceCount: 48,
+    algorithmId: 'quick',
+    shufflePattern: 'random',
+    imageFit: 'stretch',
+    speedMode: 'duration', // 'duration' | 'steps'
+    targetDuration: 7.0,
+    stepsPerSec: 120,
+    includeCompare: true,
+    sweepDuration: 1.6,
+    syncSweepAudio: true,
+    introDelay: 0.5,
+    outroDelay: 0.9,
+    highlightOpacity: 0.5,
+    showGrid: false,
+    exportFormat: 'mp4',
+
+    sourceImage: null, // HTMLImageElement or captured-frame HTMLCanvasElement
+    sourceVideo: null, // HTMLVideoElement when video input is loaded
+    sourceVideoFile: null,
+    sourceVideoUrl: null,
+    videoStartTime: 0,
+    videoEndTime: 0,
+    videoDuration: 0,
+    videoPlayDuration: 0,
+    isScrubbingVideo: false,
+    videoScrubMode: null, // 'start' | 'end' | 'range' | null
+    videoEnded: false,
+    sourceLabel: '',
+
+    // Post-sort swap media (optional)
+    switchAfterSort: false,
+    afterImage: null,
+    afterVideo: null,
+    afterVideoFile: null,
+    afterVideoUrl: null,
+    afterVideoStartTime: 0,
+    afterVideoEndTime: 0,
+    afterVideoDuration: 0,
+    afterVideoPlayDuration: 0,
+    isScrubbingAfterVideo: false,
+    afterVideoScrubMode: null,
+    afterVideoEnded: false,
+    afterMediaLabel: '',
+
+    // Sort sequence state
+    initialArray: [],
+    currentArray: [],
+    steps: [],
+    stepIndex: 0,
+    comparisons: 0,
+    operations: 0,
+
+    // Active highlight state
+    activeCompare: [],
+    activeWrite: [],
+
+    // Playback state
+    phase: 'idle', // 'idle' | 'intro' | 'sorting' | 'sweep' | 'fadeout' | 'video' | 'outro' | 'done'
+    isPlaying: false,
+    phaseElapsed: 0,
+    stepAccumulator: 0,
+    sweepIndex: 0,
+    sweepTotalDuration: 1.6,
+    fadeProgress: 0,
+
+    // Export state
+    isRecording: false,
+    mediaRecorder: null,
+    recordedChunks: [],
+    recordingStartTime: 0,
+    recordingUrl: null,
+    recordingAborted: false,
+    recordingMime: '',
+    recordingExt: 'webm',
+    exportProgressState: null,
+
+    rafId: null,
+    lastFrameTime: 0,
+  };
+
+  // =========================================================================
+  // Media Preparation (Stretch / Cover / Contain)
+  // =========================================================================
+  function drawSourceToContext(ctx, source, srcW, srcH, dstW, dstH, fit) {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, dstW, dstH);
+    if (!source || !srcW || !srcH) return;
+
+    if (fit === 'stretch') {
+      ctx.drawImage(source, 0, 0, dstW, dstH);
+    } else if (fit === 'cover') {
+      const scale = Math.max(dstW / srcW, dstH / srcH);
+      const drawW = srcW * scale;
+      const drawH = srcH * scale;
+      ctx.drawImage(source, (dstW - drawW) / 2, (dstH - drawH) / 2, drawW, drawH);
+    } else {
+      const scale = Math.min(dstW / srcW, dstH / srcH);
+      const drawW = srcW * scale;
+      const drawH = srcH * scale;
+      ctx.drawImage(source, (dstW - drawW) / 2, (dstH - drawH) / 2, drawW, drawH);
+    }
+  }
+
+  function hasAfterSwap() {
+    return Boolean(state.switchAfterSort && state.afterImage);
+  }
+
+  function getActivePostVideo() {
+    if (state.switchAfterSort && state.afterImage) {
+      if (state.afterVideo && state.afterVideoPlayDuration > 0) {
+        return {
+          video: state.afterVideo,
+          file: state.afterVideoFile,
+          url: state.afterVideoUrl,
+          startTime: state.afterVideoStartTime,
+          endTime: state.afterVideoEndTime,
+          playDuration: state.afterVideoPlayDuration,
+          isAfter: true,
+        };
+      }
+      return null;
+    }
+    if (state.sourceVideo && state.videoPlayDuration > 0) {
+      return {
+        video: state.sourceVideo,
+        file: state.sourceVideoFile,
+        url: state.sourceVideoUrl,
+        startTime: state.videoStartTime,
+        endTime: state.videoEndTime,
+        playDuration: state.videoPlayDuration,
+        isAfter: false,
+      };
+    }
+    return null;
+  }
+
+  function rebuildPreparedImage() {
+    preparedCanvas.width = state.width;
+    preparedCanvas.height = state.height;
+    afterPreparedCanvas.width = state.width;
+    afterPreparedCanvas.height = state.height;
+    mainCanvas.width = state.width;
+    mainCanvas.height = state.height;
+
+    const w = state.width;
+    const h = state.height;
+    preparedCtx.fillStyle = '#000000';
+    preparedCtx.fillRect(0, 0, w, h);
+    afterPreparedCtx.fillStyle = '#000000';
+    afterPreparedCtx.fillRect(0, 0, w, h);
+
+    if (state.sourceImage) {
+      const imgW = state.sourceImage.naturalWidth || state.sourceImage.width;
+      const imgH = state.sourceImage.naturalHeight || state.sourceImage.height;
+      drawSourceToContext(preparedCtx, state.sourceImage, imgW, imgH, w, h, state.imageFit);
+    }
+
+    if (state.afterImage) {
+      const aW = state.afterImage.naturalWidth || state.afterImage.width;
+      const aH = state.afterImage.naturalHeight || state.afterImage.height;
+      drawSourceToContext(afterPreparedCtx, state.afterImage, aW, aH, w, h, state.imageFit);
+    }
+  }
+
+  // =========================================================================
+  // Sort Preparation & State Transitions
+  // =========================================================================
+  function regenerateShuffle(newShuffle = true) {
+    stopPlayback();
+
+    if (newShuffle || state.initialArray.length !== state.sliceCount) {
+      state.initialArray = createInitialArray(state.sliceCount, state.shufflePattern);
+    }
+
+    const result = generateSortSteps(state.algorithmId, state.initialArray, {
+      includeCompare: state.includeCompare,
+    });
+    state.steps = result.steps;
+    resetToInitialState();
+    soundEngine.drawWaveform(waveformCanvas, state.sliceCount);
+  }
+
+  function resetToInitialState() {
+    state.currentArray = state.initialArray.slice();
+    state.stepIndex = 0;
+    state.comparisons = 0;
+    state.operations = 0;
+    state.activeCompare = [];
+    state.activeWrite = [];
+    state.phase = 'idle';
+    state.phaseElapsed = 0;
+    state.stepAccumulator = 0;
+    state.sweepIndex = 0;
+    state.fadeProgress = 0;
+    state.videoEnded = false;
+    state.afterVideoEnded = false;
+    if (state.sourceVideo) {
+      state.sourceVideo.pause();
+      try {
+        if (Math.abs(state.sourceVideo.currentTime - state.videoStartTime) > 0.005) {
+          state.sourceVideo.currentTime = state.videoStartTime;
+        }
+      } catch (_) {
+        // ignore
+      }
+    }
+    if (state.afterVideo) {
+      state.afterVideo.pause();
+      try {
+        if (Math.abs(state.afterVideo.currentTime - state.afterVideoStartTime) > 0.005) {
+          state.afterVideo.currentTime = state.afterVideoStartTime;
+        }
+      } catch (_) {
+        // ignore
+      }
+    }
+    updateUIStatus();
+    drawVideoTimeline();
+    drawAfterVideoTimeline();
+    render();
+  }
+
+  function getEffectiveStepsPerSec() {
+    if (state.speedMode === 'steps') {
+      return state.stepsPerSec;
+    }
+    const total = Math.max(1, state.steps.length);
+    return Math.max(1, total / Math.max(0.5, state.targetDuration));
+  }
+
+  function getEffectiveSweepDuration() {
+    if (
+      state.syncSweepAudio &&
+      soundEngine.mode === 'sample' &&
+      soundEngine.hasSample()
+    ) {
+      return soundEngine.getTrimDuration();
+    }
+    return state.sweepDuration;
+  }
+
+  // =========================================================================
+  // Playback & Animation Loop
+  // =========================================================================
+  function startPlayback() {
+    if (!state.sourceImage) return;
+    soundEngine.ensureContext();
+    if (state.phase === 'done' || state.phase === 'idle') {
+      resetToInitialState();
+      state.phase = state.introDelay > 0 ? 'intro' : 'sorting';
+      state.phaseElapsed = 0;
+    } else if (state.phase === 'sweep') {
+      soundEngine.startSweep(state.currentArray, state.sliceCount, state.sweepTotalDuration, state.phaseElapsed);
+    } else if (state.phase === 'video') {
+      const post = getActivePostVideo();
+      if (post && post.video) {
+        post.video.play().catch(() => {});
+      }
+    }
+    state.isPlaying = true;
+    state.lastFrameTime = performance.now();
+    updatePlayButton();
+    updateUIStatus();
+    scheduleLoop();
+  }
+
+  function pausePlayback() {
+    state.isPlaying = false;
+    soundEngine.stopAll();
+    if (state.sourceVideo && !state.sourceVideo.paused) {
+      state.sourceVideo.pause();
+    }
+    if (state.afterVideo && !state.afterVideo.paused) {
+      state.afterVideo.pause();
+    }
+    if (state.rafId) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+    }
+    updatePlayButton();
+    updateUIStatus();
+  }
+
+  function stopPlayback() {
+    if (state.isRecording) {
+      abortRecording();
+    }
+    pausePlayback();
+  }
+
+  function scheduleLoop() {
+    if (state.rafId) cancelAnimationFrame(state.rafId);
+    state.rafId = requestAnimationFrame(tick);
+  }
+
+  function tick(now) {
+    if (!state.isPlaying) return;
+
+    const rawDt = (now - state.lastFrameTime) / 1000;
+    state.lastFrameTime = now;
+    // タブ切り替え等のスパイクを抑える
+    const dt = Math.min(Math.max(rawDt, 0), 0.1);
+
+    advanceSimulation(dt);
+    render();
+    updateUIStatus();
+
+    if (state.isRecording && state.mediaRecorder) {
+      const pct = parseFloat(progressFill.style.width) || 0;
+      updateExportSortProgress(pct / 100);
+    }
+
+    if (state.isPlaying) {
+      state.rafId = requestAnimationFrame(tick);
+    }
+  }
+
+  function advanceSimulation(dt) {
+    const N = state.sliceCount;
+
+    if (state.phase === 'intro') {
+      state.phaseElapsed += dt;
+      if (state.phaseElapsed >= state.introDelay) {
+        state.phase = 'sorting';
+        state.phaseElapsed = 0;
+        state.stepAccumulator = 0;
+      }
+      return;
+    }
+
+    if (state.phase === 'sorting') {
+      const rate = getEffectiveStepsPerSec();
+      const stepDuration = 1 / Math.max(1, rate);
+      state.stepAccumulator += dt * rate;
+      const stepsToRun = Math.floor(state.stepAccumulator);
+      state.stepAccumulator -= stepsToRun;
+
+      if (stepsToRun > 0) {
+        let lastCompare = [];
+        let lastWrite = [];
+        let soundVal = null;
+
+        for (let k = 0; k < stepsToRun; k++) {
+          if (state.stepIndex >= state.steps.length) break;
+          const step = state.steps[state.stepIndex++];
+
+          if (step.t === 'c') {
+            state.comparisons++;
+            lastCompare = [step.a, step.b];
+            if (soundVal === null) {
+              soundVal = state.currentArray[step.a];
+            }
+          } else if (step.t === 's') {
+            state.operations++;
+            const tmp = state.currentArray[step.a];
+            state.currentArray[step.a] = state.currentArray[step.b];
+            state.currentArray[step.b] = tmp;
+            lastWrite = [step.a, step.b];
+            soundVal = state.currentArray[step.a];
+          } else if (step.t === 'w') {
+            state.operations++;
+            state.currentArray[step.a] = step.v;
+            lastWrite = step.b >= 0 && step.b !== step.a ? [step.a, step.b] : [step.a];
+            soundVal = step.v;
+          }
+        }
+
+        state.activeCompare = lastCompare;
+        state.activeWrite = lastWrite;
+
+        if (soundVal !== null && soundVal !== undefined) {
+          soundEngine.playCell(soundVal, N, {
+            isSweep: false,
+            stepDuration,
+          });
+        }
+      }
+
+      if (state.stepIndex >= state.steps.length) {
+        state.activeCompare = [];
+        state.activeWrite = [];
+        if (isSorted(state.currentArray)) {
+          // 完了スイープフェーズへ移行（始めから終わりまで順番にハイライト）
+          state.phase = 'sweep';
+          state.phaseElapsed = 0;
+          state.sweepIndex = 0;
+          state.sweepTotalDuration = Math.max(0.25, getEffectiveSweepDuration());
+          soundEngine.startSweep(state.currentArray, N, state.sweepTotalDuration, 0);
+        } else {
+          // Bogo Sort のステップ上限到達時など
+          state.phase = state.outroDelay > 0 ? 'outro' : 'done';
+          state.phaseElapsed = 0;
+          if (state.phase === 'done') {
+            finishPlayback();
+          }
+        }
+      }
+      return;
+    }
+
+    if (state.phase === 'sweep') {
+      state.phaseElapsed += dt;
+      const sweepDur = state.sweepTotalDuration;
+
+      state.sweepIndex = Math.min(N, Math.floor((state.phaseElapsed / sweepDur) * N) + 1);
+
+      if (state.phaseElapsed >= sweepDur && state.sweepIndex >= N) {
+        state.phase = 'fadeout';
+        state.phaseElapsed = 0;
+        state.fadeProgress = 0;
+      }
+      return;
+    }
+
+    if (state.phase === 'fadeout') {
+      const post = getActivePostVideo();
+      const fadeDur = post ? 0.25 : 0.35;
+      state.phaseElapsed += dt;
+      state.fadeProgress = Math.min(1, state.phaseElapsed / fadeDur);
+      if (state.phaseElapsed >= fadeDur) {
+        if (post) {
+          startVideoPhase();
+        } else {
+          state.phase = state.outroDelay > 0 ? 'outro' : 'done';
+          state.phaseElapsed = 0;
+          if (state.phase === 'done') {
+            finishPlayback();
+          }
+        }
+      }
+      return;
+    }
+
+    if (state.phase === 'video') {
+      const post = getActivePostVideo();
+      const v = post ? post.video : null;
+      const endedFlag = post && post.isAfter ? state.afterVideoEnded : state.videoEnded;
+      const targetEnd =
+        v && post.playDuration > 0
+          ? Math.min(v.duration || Infinity, post.startTime + post.playDuration)
+          : v
+          ? v.duration || Infinity
+          : 0;
+      if (!v || endedFlag || v.ended || v.currentTime >= targetEnd - 0.015) {
+        if (v && !v.paused) {
+          v.pause();
+        }
+        state.phase = state.outroDelay > 0 ? 'outro' : 'done';
+        state.phaseElapsed = 0;
+        if (state.phase === 'done') {
+          finishPlayback();
+        }
+      }
+      return;
+    }
+
+    if (state.phase === 'outro') {
+      state.phaseElapsed += dt;
+      if (state.phaseElapsed >= state.outroDelay) {
+        state.phase = 'done';
+        finishPlayback();
+      }
+    }
+  }
+
+  function startVideoPhase() {
+    const post = getActivePostVideo();
+    const v = post ? post.video : null;
+    if (!v) {
+      state.phase = 'done';
+      finishPlayback();
+      return;
+    }
+    state.phase = 'video';
+    state.phaseElapsed = 0;
+    if (post.isAfter) {
+      state.afterVideoEnded = false;
+    } else {
+      state.videoEnded = false;
+    }
+    soundEngine.ensureContext();
+    try {
+      if (Math.abs(v.currentTime - post.startTime) > 0.02) {
+        v.currentTime = post.startTime;
+      }
+    } catch (_) {
+      // ignore
+    }
+    const playPromise = v.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err) => {
+        console.warn('Video playback failed:', err);
+        if (post.isAfter) {
+          state.afterVideoEnded = true;
+        } else {
+          state.videoEnded = true;
+        }
+      });
+    }
+  }
+
+  function finishPlayback() {
+    state.isPlaying = false;
+    if (state.sourceVideo && !state.sourceVideo.paused) {
+      state.sourceVideo.pause();
+    }
+    if (state.afterVideo && !state.afterVideo.paused) {
+      state.afterVideo.pause();
+    }
+    if (state.rafId) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+    }
+    updatePlayButton();
+    if (state.isRecording) {
+      finalizeRecording();
+    }
+  }
+
+  // =========================================================================
+  // Canvas Rendering
+  // =========================================================================
+  function render() {
+    const w = state.width;
+    const h = state.height;
+    const N = state.sliceCount;
+    const arr = state.currentArray;
+
+    mainCtx.fillStyle = '#111111';
+    mainCtx.fillRect(0, 0, w, h);
+
+    // 切替先動画のスクラブ中は切替先フレームを直接プレビュー
+    if (state.isScrubbingAfterVideo && state.afterVideo && state.afterVideo.readyState >= 2) {
+      drawSourceToContext(
+        mainCtx,
+        state.afterVideo,
+        state.afterVideo.videoWidth,
+        state.afterVideo.videoHeight,
+        w,
+        h,
+        state.imageFit
+      );
+      renderStructureStrip();
+      drawAfterVideoTimeline();
+      return;
+    }
+
+    if (!state.sourceImage) {
+      const scale = Math.max(0.55, Math.min(w, h) / 720);
+      mainCtx.save();
+      mainCtx.textAlign = 'center';
+      mainCtx.textBaseline = 'middle';
+      mainCtx.fillStyle = '#FFFFFF';
+      mainCtx.font = `700 ${Math.round(28 * scale)}px "Outfit", "Zen Kaku Gothic New", sans-serif`;
+      mainCtx.fillText('画像・動画を選ぶ', w / 2, h / 2);
+      mainCtx.restore();
+      renderStructureStrip();
+      return;
+    }
+
+    // メイン動画スクラブ中はメイン動画フレームをプレビュー
+    if (state.isScrubbingVideo && state.sourceVideo && state.sourceVideo.readyState >= 2) {
+      drawSourceToContext(
+        mainCtx,
+        state.sourceVideo,
+        state.sourceVideo.videoWidth,
+        state.sourceVideo.videoHeight,
+        w,
+        h,
+        state.imageFit
+      );
+      renderStructureStrip();
+      drawVideoTimeline();
+      return;
+    }
+
+    // 動画本編再生中・再生後の余韻/完了は対象動画のフレームを描画
+    const activePostVideo = getActivePostVideo();
+    if (
+      activePostVideo &&
+      (state.phase === 'video' || state.phase === 'outro' || state.phase === 'done') &&
+      activePostVideo.video.readyState >= 2
+    ) {
+      drawSourceToContext(
+        mainCtx,
+        activePostVideo.video,
+        activePostVideo.video.videoWidth,
+        activePostVideo.video.videoHeight,
+        w,
+        h,
+        state.imageFit
+      );
+      renderStructureStrip();
+      if (activePostVideo.isAfter) {
+        drawAfterVideoTimeline();
+      } else {
+        drawVideoTimeline();
+      }
+      return;
+    }
+
+    // 1. 縦スライス描画（切替先メディア設定時は左から緑ハイライト通過ごとにセル単位で入替）
+    const swapActive = hasAfterSwap();
+    for (let i = 0; i < N; i++) {
+      const val = arr[i];
+      const dstX = Math.round((i * w) / N);
+      const dstX2 = Math.round(((i + 1) * w) / N);
+      const dstW = dstX2 - dstX;
+
+      const srcX = Math.round((val * w) / N);
+      const srcX2 = Math.round(((val + 1) * w) / N);
+      const srcW = srcX2 - srcX;
+
+      if (dstW > 0 && srcW > 0) {
+        const useAfter =
+          swapActive &&
+          ((state.phase === 'sweep' && i < state.sweepIndex) ||
+            state.phase === 'fadeout' ||
+            state.phase === 'outro' ||
+            state.phase === 'done');
+        const srcCanvas = useAfter ? afterPreparedCanvas : preparedCanvas;
+        mainCtx.drawImage(srcCanvas, srcX, 0, srcW, h, dstX, 0, dstW, h);
+      }
+    }
+
+    // 2. スライス境界線（任意）
+    if (state.showGrid && N <= 160) {
+      mainCtx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+      mainCtx.lineWidth = 1;
+      mainCtx.beginPath();
+      for (let i = 1; i < N; i++) {
+        const x = Math.round((i * w) / N) + 0.5;
+        mainCtx.moveTo(x, 0);
+        mainCtx.lineTo(x, h);
+      }
+      mainCtx.stroke();
+    }
+
+    // 3. ハイライトオーバーレイ
+    const alpha = state.highlightOpacity;
+
+    const highlightCell = (idx, fillStyle, borderStyle) => {
+      if (idx < 0 || idx >= N) return;
+      const x = Math.round((idx * w) / N);
+      const x2 = Math.round(((idx + 1) * w) / N);
+      const cw = Math.max(1, x2 - x);
+      mainCtx.fillStyle = fillStyle;
+      mainCtx.fillRect(x, 0, cw, h);
+      if (borderStyle) {
+        mainCtx.fillStyle = borderStyle;
+        mainCtx.fillRect(x, 0, cw, Math.max(4, Math.round(h * 0.012)));
+        mainCtx.fillRect(x, h - Math.max(4, Math.round(h * 0.012)), cw, Math.max(4, Math.round(h * 0.012)));
+      }
+    };
+
+    if (state.phase === 'sorting') {
+      // 比較セル（アンバー/イエロー）
+      for (const idx of state.activeCompare) {
+        if (!state.activeWrite.includes(idx)) {
+          highlightCell(idx, `rgba(250, 204, 21, ${alpha * 0.65})`, null);
+        }
+      }
+      // 操作（交換・書き込み）セル（鮮やかな赤）
+      for (const idx of state.activeWrite) {
+        highlightCell(
+          idx,
+          `rgba(239, 68, 68, ${alpha})`,
+          `rgba(254, 202, 202, ${Math.min(1, alpha + 0.35)})`
+        );
+      }
+    } else if (state.phase === 'sweep') {
+      // 通過済みセルを左から右へ順番に緑ハイライト
+      const head = state.sweepIndex - 1;
+      for (let i = 0; i < state.sweepIndex; i++) {
+        if (i === head) {
+          highlightCell(
+            i,
+            `rgba(187, 247, 208, ${Math.min(0.92, alpha + 0.32)})`,
+            '#ffffff'
+          );
+        } else {
+          highlightCell(
+            i,
+            `rgba(34, 197, 94, ${alpha * 0.78})`,
+            `rgba(134, 239, 172, ${Math.min(1, alpha + 0.2)})`
+          );
+        }
+      }
+    } else if (state.phase === 'fadeout') {
+      const rem = 1 - state.fadeProgress;
+      if (rem > 0.005) {
+        mainCtx.fillStyle = `rgba(34, 197, 94, ${alpha * 0.78 * rem})`;
+        mainCtx.fillRect(0, 0, w, h);
+      }
+    }
+
+    // 4. UI上部のリアルタイム配列構造スリットを更新
+    renderStructureStrip();
+  }
+
+  /**
+   * 局所オーバーライド④：構造の主役化
+   * 現在の配列順列をそのままフラットな垂直スリットバーとして描画する
+   */
+  function renderStructureStrip() {
+    if (!structureCtx || !structureCanvas) return;
+    const w = structureCanvas.width;
+    const h = structureCanvas.height;
+    const N = state.sliceCount;
+    const arr = state.currentArray;
+
+    structureCtx.clearRect(0, 0, w, h);
+
+    if (!N || arr.length !== N) return;
+
+    const gap = N <= 64 ? 1 : 0;
+    for (let i = 0; i < N; i++) {
+      const val = arr[i];
+      const x = Math.round((i * w) / N);
+      const x2 = Math.round(((i + 1) * w) / N);
+      const bw = Math.max(1, x2 - x - gap);
+      const ratio = (val + 1) / N;
+      const bh = Math.max(3, Math.round(ratio * h));
+      const y = h - bh;
+
+      if (state.phase === 'sorting' && state.activeWrite.includes(i)) {
+        structureCtx.fillStyle = '#E62B1E';
+      } else if (state.phase === 'sorting' && state.activeCompare.includes(i)) {
+        structureCtx.fillStyle = '#111111';
+      } else if (state.phase === 'sweep' && i < state.sweepIndex) {
+        structureCtx.fillStyle = i === state.sweepIndex - 1 ? '#E62B1E' : '#111111';
+      } else {
+        structureCtx.fillStyle = '#282828';
+      }
+
+      structureCtx.fillRect(x, y, bw, bh);
+    }
+  }
+
+  // =========================================================================
+  // Export Progress Visualizer (進捗をソートアルゴリズムの整列で表現)
+  // =========================================================================
+  function initExportSortProgress() {
+    const count = 64;
+    const algo = state.algorithmId === 'bogo' ? 'quick' : state.algorithmId;
+    const initArr = createInitialArray(count, 'random');
+    const res = generateSortSteps(algo, initArr, { includeCompare: true });
+    state.exportProgressState = {
+      count,
+      array: initArr.slice(),
+      steps: res.steps,
+      stepIndex: 0,
+      activeCompare: [],
+      activeWrite: [],
+      ratio: 0,
+    };
+    updateExportSortProgress(0);
+  }
+
+  function updateExportSortProgress(rawRatio) {
+    const eps = state.exportProgressState;
+    if (!eps) return;
+
+    const ratio = Math.max(0, Math.min(1, rawRatio));
+    eps.ratio = ratio;
+
+    const targetStep = Math.min(eps.steps.length, Math.round(ratio * eps.steps.length));
+    let lastCompare = [];
+    let lastWrite = [];
+
+    while (eps.stepIndex < targetStep) {
+      const st = eps.steps[eps.stepIndex++];
+      if (st.t === 'c') {
+        lastCompare = [st.a, st.b];
+      } else if (st.t === 's') {
+        const tmp = eps.array[st.a];
+        eps.array[st.a] = eps.array[st.b];
+        eps.array[st.b] = tmp;
+        lastWrite = [st.a, st.b];
+      } else if (st.t === 'w') {
+        eps.array[st.a] = st.v;
+        lastWrite = st.b >= 0 && st.b !== st.a ? [st.a, st.b] : [st.a];
+      }
+    }
+
+    if (ratio >= 1) {
+      eps.activeCompare = [];
+      eps.activeWrite = [];
+    } else if (lastWrite.length || lastCompare.length) {
+      eps.activeCompare = lastCompare;
+      eps.activeWrite = lastWrite;
+    }
+
+    // 1. オーバーレイ中央のソート進捗 Canvas 描画
+    if (exportSortCtx && exportSortCanvas) {
+      const w = exportSortCanvas.width;
+      const h = exportSortCanvas.height;
+      const N = eps.count;
+      exportSortCtx.clearRect(0, 0, w, h);
+
+      const gap = 2;
+      for (let i = 0; i < N; i++) {
+        const val = eps.array[i];
+        const x = Math.round((i * w) / N);
+        const x2 = Math.round(((i + 1) * w) / N);
+        const bw = Math.max(2, x2 - x - gap);
+        const bh = Math.max(6, Math.round(((val + 1) / N) * h));
+        const y = h - bh;
+
+        if (eps.activeWrite.includes(i)) {
+          exportSortCtx.fillStyle = '#E62B1E';
+        } else if (eps.activeCompare.includes(i)) {
+          exportSortCtx.fillStyle = '#7A7A7A';
+        } else {
+          exportSortCtx.fillStyle = '#FFFFFF';
+        }
+        exportSortCtx.fillRect(x, y, bw, bh);
+      }
+    }
+
+    // 2. 右上の構造スリットバーも進捗ソートに同期
+    if (structureCtx && structureCanvas) {
+      const w = structureCanvas.width;
+      const h = structureCanvas.height;
+      const N = eps.count;
+      structureCtx.clearRect(0, 0, w, h);
+      for (let i = 0; i < N; i++) {
+        const val = eps.array[i];
+        const x = Math.round((i * w) / N);
+        const x2 = Math.round(((i + 1) * w) / N);
+        const bw = Math.max(1, x2 - x - 1);
+        const bh = Math.max(3, Math.round(((val + 1) / N) * h));
+        structureCtx.fillStyle = eps.activeWrite.includes(i) ? '#E62B1E' : '#282828';
+        structureCtx.fillRect(x, h - bh, bw, bh);
+      }
+    }
+
+    if (exportProgressPct) {
+      exportProgressPct.textContent = `${Math.round(ratio * 100)}%`;
+    }
+    progressFill.style.width = `${(ratio * 100).toFixed(1)}%`;
+  }
+
+  // =========================================================================
+  // Video Export (RECなし・WebCodecsオフライン書き出し + フォールバック)
+  // =========================================================================
+  function showExportResult(blob, ext, durationSec) {
+    if (state.recordingUrl) {
+      URL.revokeObjectURL(state.recordingUrl);
+    }
+    state.recordingUrl = URL.createObjectURL(blob);
+
+    const safeAlgo = state.algorithmId;
+    const filename = `sort-${safeAlgo}-${state.sliceCount}slices-${state.width}x${state.height}.${ext}`;
+    btnDownloadVideo.href = state.recordingUrl;
+    btnDownloadVideo.download = filename;
+
+    const sizeMB = (blob.size / (1024 * 1024)).toFixed(2);
+    exportMeta.textContent = `${ext.toUpperCase()}　${sizeMB} MB　${durationSec.toFixed(1)}s`;
+
+    exportPreviewVideo.src = state.recordingUrl;
+    exportCard.classList.remove('hidden');
+    exportCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function chooseMimeType(pref) {
+    if (typeof MediaRecorder === 'undefined') return null;
+
+    const mp4Candidates = [
+      { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
+      { mime: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
+      { mime: 'video/mp4', ext: 'mp4' },
+    ];
+    const webmCandidates = [
+      { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
+      { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
+      { mime: 'video/webm;codecs=vp9', ext: 'webm' },
+      { mime: 'video/webm', ext: 'webm' },
+    ];
+
+    let list;
+    if (pref === 'mp4') {
+      list = [...mp4Candidates, ...webmCandidates];
+    } else if (pref === 'webm') {
+      list = [...webmCandidates, ...mp4Candidates];
+    } else {
+      list = [...mp4Candidates, ...webmCandidates];
+    }
+
+    for (const item of list) {
+      if (MediaRecorder.isTypeSupported(item.mime)) {
+        return item;
+      }
+    }
+    return { mime: '', ext: 'webm' };
+  }
+
+  async function startExport() {
+    if (!state.sourceImage) return;
+
+    stopPlayback();
+    resetToInitialState();
+
+    state.recordingAborted = false;
+    state.isRecording = true;
+    state.mediaRecorder = null;
+    state.recordingStartTime = performance.now();
+    exportCard.classList.add('hidden');
+
+    initExportSortProgress();
+    setRecordingUI(true);
+
+    // WebCodecs が使える環境では REC なしの高速オフライン書き出しを使用（デフォルトで X/Twitter 互換の軽量 MP4 を優先）
+    const preferOffline = window.VideoExporter && window.VideoExporter.isSupported();
+
+    if (preferOffline) {
+      const post = getActivePostVideo();
+      try {
+        const result = await window.VideoExporter.exportOfflineVideo({
+          width: state.width,
+          height: state.height,
+          fps: state.fps,
+          preferredFormat: state.exportFormat,
+          sliceCount: state.sliceCount,
+          initialArray: state.initialArray,
+          steps: state.steps,
+          stepsPerSec: getEffectiveStepsPerSec(),
+          introDelay: state.introDelay,
+          sweepDuration: Math.max(0.25, getEffectiveSweepDuration()),
+          outroDelay: state.outroDelay,
+          highlightOpacity: state.highlightOpacity,
+          showGrid: state.showGrid,
+          preparedCanvas,
+          afterPreparedCanvas: hasAfterSwap() ? afterPreparedCanvas : null,
+          imageFit: state.imageFit,
+          drawSourceToContext,
+          isSortedFn: isSorted,
+          sourceVideoFile: post ? post.file : null,
+          sourceVideoUrl: post ? post.url : null,
+          videoStartTime: post ? post.startTime : 0,
+          videoPlayDuration: post ? post.playDuration : 0,
+          soundMode: soundEngine.mode,
+          volume: soundEngine.volume,
+          sampleBuffer: soundEngine.buffer,
+          trimStart: soundEngine.trimStart,
+          trimEnd: soundEngine.trimEnd,
+          slicePlayMode: soundEngine.slicePlayMode,
+          onProgress: (p) => updateExportSortProgress(p),
+          isAborted: () => state.recordingAborted,
+        });
+
+        state.isRecording = false;
+        setRecordingUI(false);
+        if (!state.recordingAborted && result && result.blob) {
+          showExportResult(result.blob, result.ext, result.durationSec);
+        }
+        return;
+      } catch (err) {
+        if (err && err.message === 'EXPORT_ABORTED') {
+          state.isRecording = false;
+          setRecordingUI(false);
+          return;
+        }
+        console.warn('Offline WebCodecs export failed, falling back:', err);
+      }
+    }
+
+    // フォールバック（WebCodecs非対応ブラウザ時。軽量ビットレート・MP4優先で書き出し）
+    if (typeof MediaRecorder === 'undefined') {
+      state.isRecording = false;
+      setRecordingUI(false);
+      alert('このブラウザは動画書き出しに対応していません。');
+      return;
+    }
+
+    const chosen = chooseMimeType(state.exportFormat);
+    state.recordingMime = chosen.mime;
+    state.recordingExt = chosen.ext;
+    state.recordedChunks = [];
+
+    const audioStream = soundEngine.startRecordingStream();
+    const videoStream = mainCanvas.captureStream(state.fps);
+    const combinedStream = new MediaStream([
+      ...videoStream.getVideoTracks(),
+      ...audioStream.getAudioTracks(),
+    ]);
+
+    const videoBitsPerSecond = window.VideoExporter
+      ? window.VideoExporter.calcTargetVideoBitrate(state.width, state.height, state.fps)
+      : 2_500_000;
+
+    const recOptions = {
+      videoBitsPerSecond,
+      audioBitsPerSecond: 192_000,
+    };
+    if (chosen.mime) {
+      recOptions.mimeType = chosen.mime;
+    }
+
+    let recorder;
+    try {
+      recorder = new MediaRecorder(combinedStream, recOptions);
+    } catch (_) {
+      recorder = new MediaRecorder(combinedStream);
+    }
+
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) {
+        state.recordedChunks.push(e.data);
+      }
+    };
+
+    recorder.onstop = () => {
+      soundEngine.stopRecordingStream();
+      state.mediaRecorder = null;
+      state.isRecording = false;
+      setRecordingUI(false);
+
+      if (state.recordingAborted || state.recordedChunks.length === 0) {
+        return;
+      }
+
+      const blobType = state.recordingMime || 'video/webm';
+      const blob = new Blob(state.recordedChunks, { type: blobType });
+      const durSec = (performance.now() - state.recordingStartTime) / 1000;
+      showExportResult(blob, state.recordingExt, durSec);
+    };
+
+    state.mediaRecorder = recorder;
+    render();
+    recorder.start(100);
+    startPlayback();
+  }
+
+  function finalizeRecording() {
+    if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') {
+      state.mediaRecorder.stop();
+    }
+    state.isRecording = false;
+  }
+
+  function abortRecording() {
+    state.recordingAborted = true;
+    if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') {
+      state.mediaRecorder.stop();
+      state.mediaRecorder = null;
+    }
+    state.isRecording = false;
+    soundEngine.stopRecordingStream();
+    setRecordingUI(false);
+  }
+
+  function syncActionAvailability() {
+    const hasImg = Boolean(state.sourceImage);
+    canvasWrapper.classList.toggle('is-empty', !hasImg);
+    if (state.isRecording) {
+      btnPlayPause.disabled = true;
+      btnReset.disabled = true;
+      btnShuffle.disabled = true;
+      btnExport.disabled = false;
+    } else {
+      btnPlayPause.disabled = !hasImg;
+      btnReset.disabled = !hasImg;
+      btnShuffle.disabled = false;
+      btnExport.disabled = !hasImg;
+    }
+  }
+
+  function setRecordingUI(active) {
+    exportProgressOverlay.classList.toggle('hidden', !active);
+    progressFill.classList.toggle('is-recording', active);
+    if (controlsColumn) {
+      controlsColumn.classList.toggle('recording-locked', active);
+    }
+    btnExport.textContent = active ? '書き出し中止' : '動画を書き出す';
+    if (active) {
+      phasePill.className = 'phase-label recording';
+      phasePill.textContent = '書き出し中';
+      statText.textContent = '';
+    } else {
+      state.exportProgressState = null;
+      updateUIStatus();
+      render();
+    }
+    syncActionAvailability();
+  }
+
+  // =========================================================================
+  // UI Status & Helpers
+  // =========================================================================
+  function updatePlayButton() {
+    btnPlayPause.textContent = state.isPlaying ? '一時停止' : '再生';
+  }
+
+  function updateHeaderBadges() {
+    badgeResolution.textContent = `${state.width}×${state.height}`;
+    badgeFps.textContent = `${state.fps}FPS`;
+    badgeSlices.textContent = `${state.sliceCount} SLICES`;
+    if (badgeAlgo) {
+      badgeAlgo.textContent = state.algorithmId.toUpperCase();
+    }
+  }
+
+  function updateUIStatus() {
+    if (state.isRecording && !state.mediaRecorder) return;
+    if (!state.sourceImage) {
+      phasePill.className = 'phase-label';
+      phasePill.textContent = '';
+      progressFill.style.width = '0%';
+      statText.textContent = '';
+      return;
+    }
+
+    const postVideo = getActivePostVideo();
+    const hasVideo = Boolean(postVideo);
+    const sortWeight = hasVideo ? 55 : 85;
+    const sweepWeight = hasVideo ? 10 : 15;
+    const totalSteps = Math.max(1, state.steps.length);
+    let pct = 0;
+    let label = '';
+    let pillClass = 'phase-label';
+
+    if (state.isRecording) {
+      pillClass += ' recording';
+    }
+
+    switch (state.phase) {
+      case 'idle':
+      case 'intro':
+        label = '';
+        pct = 0;
+        break;
+      case 'sorting':
+        label = 'ソート中';
+        pct = (state.stepIndex / totalSteps) * sortWeight;
+        break;
+      case 'sweep':
+        label = '完了ハイライト';
+        pct = sortWeight + (state.sweepIndex / state.sliceCount) * sweepWeight;
+        break;
+      case 'fadeout':
+        label = hasVideo ? '完了ハイライト' : '完了';
+        pct = sortWeight + sweepWeight;
+        break;
+      case 'video': {
+        label = '本編再生中';
+        const v = postVideo ? postVideo.video : null;
+        const startSec = postVideo ? postVideo.startTime : 0;
+        const maxRemaining = v && v.duration > startSec ? v.duration - startSec : 0;
+        const playable = postVideo && postVideo.playDuration > 0 ? Math.min(maxRemaining, postVideo.playDuration) : maxRemaining;
+        const vRatio = playable > 0 && v ? Math.max(0, Math.min(1, (v.currentTime - startSec) / playable)) : 0;
+        pct = sortWeight + sweepWeight + vRatio * (100 - sortWeight - sweepWeight);
+        break;
+      }
+      case 'outro':
+      case 'done':
+        label = '完了';
+        pct = 100;
+        break;
+    }
+
+    phasePill.className = pillClass;
+    phasePill.textContent = label;
+    progressFill.style.width = `${Math.min(100, Math.max(0, pct)).toFixed(1)}%`;
+    statText.textContent = `ステップ ${state.stepIndex}　比較 ${state.comparisons}　操作 ${state.operations}`;
+  }
+
+  function formatTimeMMSS(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const mm = String(Math.floor(s / 60)).padStart(2, '0');
+    const ss = String(s % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  }
+
+  // =========================================================================
+  // File Loading (Image, Video & Audio)
+  // =========================================================================
+  function clearSourceVideo() {
+    soundEngine.disconnectVideoElement();
+    if (state.sourceVideo) {
+      try {
+        state.sourceVideo.pause();
+        state.sourceVideo.removeAttribute('src');
+        state.sourceVideo.load();
+      } catch (_) {
+        // ignore
+      }
+      state.sourceVideo = null;
+    }
+    if (state.sourceVideoUrl) {
+      URL.revokeObjectURL(state.sourceVideoUrl);
+      state.sourceVideoUrl = null;
+    }
+    state.sourceVideoFile = null;
+    state.videoStartTime = 0;
+    state.videoEndTime = 0;
+    state.videoDuration = 0;
+    state.videoPlayDuration = 0;
+    state.isScrubbingVideo = false;
+    state.videoScrubMode = null;
+    state.videoEnded = false;
+    videoStartSection.classList.add('hidden');
+  }
+
+  function drawVideoTimeline() {
+    if (!videoTimelineCtx || !videoTimelineCanvas) return;
+    const ctx = videoTimelineCtx;
+    const w = videoTimelineCanvas.width;
+    const h = videoTimelineCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.fillStyle = '#C4C4C4';
+    ctx.fillRect(0, 0, w, h);
+
+    const dur = state.videoDuration;
+    if (!state.sourceVideo || dur <= 0) return;
+
+    const startX = (state.videoStartTime / dur) * w;
+    const endX = (state.videoEndTime / dur) * w;
+
+    // 選択区間を純白フラット面で明示
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(startX, 0, Math.max(1, endX - startX), h);
+
+    // 控えめな時間目盛り
+    const tickStep = dur <= 10 ? 1 : dur <= 30 ? 2 : dur <= 90 ? 5 : 10;
+    ctx.fillStyle = '#E0E0E0';
+    for (let t = tickStep; t < dur; t += tickStep) {
+      const tx = Math.round((t / dur) * w);
+      ctx.fillRect(tx, h - 8, 1, 8);
+    }
+
+    // 再生中・スクラブ中の現在位置ヘッド
+    if (state.phase === 'video' || state.isScrubbingVideo) {
+      const curX = Math.max(0, Math.min(w - 2, Math.round((state.sourceVideo.currentTime / dur) * w)));
+      ctx.fillStyle = '#111111';
+      ctx.fillRect(curX, 0, 2, h);
+    }
+
+    // 開始・終了ドラッグハンドル（音声波形と統一した #E62B1E）
+    const sx = Math.max(0, Math.min(w - 2, Math.round(startX)));
+    const ex = Math.max(2, Math.min(w, Math.round(endX)));
+    ctx.fillStyle = '#E62B1E';
+    ctx.fillRect(sx, 0, 2, h);
+    ctx.fillRect(sx, 0, 7, 10);
+    ctx.fillRect(ex - 2, 0, 2, h);
+    ctx.fillRect(Math.max(0, ex - 7), 0, 7, 10);
+  }
+
+  function captureVideoFrame(video) {
+    if (!video || !video.videoWidth || !video.videoHeight) return;
+    let frameCanvas = state.sourceImage;
+    if (!(frameCanvas instanceof HTMLCanvasElement) || frameCanvas.width !== video.videoWidth || frameCanvas.height !== video.videoHeight) {
+      frameCanvas = document.createElement('canvas');
+      frameCanvas.width = video.videoWidth;
+      frameCanvas.height = video.videoHeight;
+    }
+    const fctx = frameCanvas.getContext('2d', { alpha: false });
+    fctx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+    state.sourceImage = frameCanvas;
+    rebuildPreparedImage();
+    render();
+  }
+
+  function applyVideoRange(rawStart, rawEnd, previewSec = null) {
+    const v = state.sourceVideo;
+    if (!v || state.videoDuration <= 0) return;
+
+    if (state.isPlaying || state.isRecording) {
+      stopPlayback();
+    }
+    if (state.phase !== 'idle') {
+      resetToInitialState();
+    }
+
+    const dur = state.videoDuration;
+    const minLen = Math.min(0.1, dur);
+    const s = Math.max(0, Math.min(dur - minLen, Number.isFinite(rawStart) ? rawStart : 0));
+    const e = Math.max(s + minLen, Math.min(dur, Number.isFinite(rawEnd) ? rawEnd : dur));
+
+    state.videoStartTime = s;
+    state.videoEndTime = e;
+    state.videoPlayDuration = e - s;
+
+    videoStartNumber.max = Math.max(0, dur - minLen).toFixed(2);
+    videoEndNumber.max = dur.toFixed(2);
+    videoDurationNumber.max = Math.max(minLen, dur - s).toFixed(2);
+
+    videoStartNumber.value = s.toFixed(2);
+    videoEndNumber.value = e.toFixed(2);
+    videoDurationNumber.value = state.videoPlayDuration.toFixed(2);
+
+    drawVideoTimeline();
+
+    if (previewSec !== null && Number.isFinite(previewSec)) {
+      const target = Math.max(0, Math.min(dur, previewSec));
+      try {
+        if (Math.abs(v.currentTime - target) > 0.005) {
+          v.currentTime = target;
+        } else if (state.videoScrubMode === 'end') {
+          render();
+        } else {
+          captureVideoFrame(v);
+        }
+      } catch (_) {
+        render();
+      }
+    }
+  }
+
+  function loadMediaFile(file) {
+    if (!file) return;
+    if (file.type.startsWith('video/')) {
+      loadVideoFile(file);
+    } else if (file.type.startsWith('image/')) {
+      loadImageFile(file);
+    }
+  }
+
+  function loadImageFile(file) {
+    if (!file || !file.type.startsWith('image/')) return;
+    stopPlayback();
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      clearSourceVideo();
+      state.sourceImage = img;
+      state.sourceLabel = file.name;
+      imageFileName.textContent = file.name;
+      resetToInitialState();
+      syncActionAvailability();
+      rebuildPreparedImage();
+      updateUIStatus();
+      render();
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      alert('画像を読み込めませんでした。');
+    };
+    img.src = url;
+  }
+
+  function loadVideoFile(file) {
+    if (!file || !file.type.startsWith('video/')) return;
+    stopPlayback();
+    imageFileName.textContent = `${file.name} を読み込み中`;
+
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.playsInline = true;
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', '');
+    video.preload = 'auto';
+    video.muted = true; // 初期フレームデコード用（完了後に解除）
+    video.src = url;
+
+    let initialized = false;
+
+    const finalizeInitialLoad = () => {
+      if (initialized) return;
+      if (!video.videoWidth || !video.videoHeight) return;
+      initialized = true;
+
+      clearSourceVideo();
+      video.muted = false;
+      video.pause();
+
+      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+
+      video.addEventListener('ended', () => {
+        state.videoEnded = true;
+      });
+
+      video.addEventListener('seeked', () => {
+        if (state.sourceVideo !== video) return;
+        if (state.isScrubbingVideo && (state.videoScrubMode === 'end' || state.videoScrubMode === 'range')) {
+          // 終了地点・範囲ドラッグ中はソート用開始フレームを保ったままプレビュー
+          render();
+          drawVideoTimeline();
+        } else if (state.phase === 'idle' || state.isScrubbingVideo) {
+          captureVideoFrame(video);
+          drawVideoTimeline();
+        }
+      });
+
+      state.sourceVideo = video;
+      state.sourceVideoFile = file;
+      state.sourceVideoUrl = url;
+      state.videoDuration = duration;
+      state.videoStartTime = 0;
+      state.videoEndTime = duration;
+      state.videoPlayDuration = duration;
+      state.isScrubbingVideo = false;
+      state.videoScrubMode = null;
+      state.sourceLabel = file.name;
+      imageFileName.textContent = file.name;
+
+      videoStartNumber.max = Math.max(0, duration - 0.1).toFixed(2);
+      videoEndNumber.max = duration.toFixed(2);
+      videoDurationNumber.max = duration.toFixed(2);
+      videoStartNumber.value = '0.00';
+      videoEndNumber.value = duration.toFixed(2);
+      videoDurationNumber.value = duration.toFixed(2);
+      videoStartSection.classList.toggle('hidden', duration <= 0);
+
+      soundEngine.connectVideoElement(video);
+      captureVideoFrame(video);
+      resetToInitialState();
+      syncActionAvailability();
+      updateUIStatus();
+      drawVideoTimeline();
+    };
+
+    video.addEventListener('loadeddata', () => {
+      if (video.currentTime === 0 && video.readyState >= 2) {
+        finalizeInitialLoad();
+      } else {
+        try {
+          video.currentTime = 0;
+        } catch (_) {
+          finalizeInitialLoad();
+        }
+      }
+    }, { once: true });
+
+    video.addEventListener('seeked', () => {
+      finalizeInitialLoad();
+    }, { once: true });
+
+    video.addEventListener('error', () => {
+      if (!initialized) {
+        URL.revokeObjectURL(url);
+        imageFileName.textContent = state.sourceLabel || '画像・動画を選ぶ';
+        alert('動画を読み込めませんでした。');
+      }
+    }, { once: true });
+
+    video.load();
+  }
+
+  // =========================================================================
+  // Post-Sort Swap Media (完了時にセル単位で入れ替える別画像・別動画)
+  // =========================================================================
+  function clearAfterVideo() {
+    soundEngine.disconnectVideoElement('after');
+    if (state.afterVideo) {
+      try {
+        state.afterVideo.pause();
+        state.afterVideo.removeAttribute('src');
+        state.afterVideo.load();
+      } catch (_) {
+        // ignore
+      }
+      state.afterVideo = null;
+    }
+    if (state.afterVideoUrl) {
+      URL.revokeObjectURL(state.afterVideoUrl);
+      state.afterVideoUrl = null;
+    }
+    state.afterVideoFile = null;
+    state.afterVideoStartTime = 0;
+    state.afterVideoEndTime = 0;
+    state.afterVideoDuration = 0;
+    state.afterVideoPlayDuration = 0;
+    state.isScrubbingAfterVideo = false;
+    state.afterVideoScrubMode = null;
+    state.afterVideoEnded = false;
+    afterVideoTimelineSection.classList.add('hidden');
+  }
+
+  function drawAfterVideoTimeline() {
+    if (!afterVideoTimelineCtx || !afterVideoTimelineCanvas) return;
+    const ctx = afterVideoTimelineCtx;
+    const w = afterVideoTimelineCanvas.width;
+    const h = afterVideoTimelineCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.fillStyle = '#C4C4C4';
+    ctx.fillRect(0, 0, w, h);
+
+    const dur = state.afterVideoDuration;
+    if (!state.afterVideo || dur <= 0) return;
+
+    const startX = (state.afterVideoStartTime / dur) * w;
+    const endX = (state.afterVideoEndTime / dur) * w;
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(startX, 0, Math.max(1, endX - startX), h);
+
+    const tickStep = dur <= 10 ? 1 : dur <= 30 ? 2 : dur <= 90 ? 5 : 10;
+    ctx.fillStyle = '#E0E0E0';
+    for (let t = tickStep; t < dur; t += tickStep) {
+      const tx = Math.round((t / dur) * w);
+      ctx.fillRect(tx, h - 8, 1, 8);
+    }
+
+    const post = getActivePostVideo();
+    if ((state.phase === 'video' && post && post.isAfter) || state.isScrubbingAfterVideo) {
+      const curX = Math.max(0, Math.min(w - 2, Math.round((state.afterVideo.currentTime / dur) * w)));
+      ctx.fillStyle = '#111111';
+      ctx.fillRect(curX, 0, 2, h);
+    }
+
+    const sx = Math.max(0, Math.min(w - 2, Math.round(startX)));
+    const ex = Math.max(2, Math.min(w, Math.round(endX)));
+    ctx.fillStyle = '#E62B1E';
+    ctx.fillRect(sx, 0, 2, h);
+    ctx.fillRect(sx, 0, 7, 10);
+    ctx.fillRect(ex - 2, 0, 2, h);
+    ctx.fillRect(Math.max(0, ex - 7), 0, 7, 10);
+  }
+
+  function captureAfterVideoFrame(video) {
+    if (!video || !video.videoWidth || !video.videoHeight) return;
+    let frameCanvas = state.afterImage;
+    if (
+      !(frameCanvas instanceof HTMLCanvasElement) ||
+      frameCanvas.width !== video.videoWidth ||
+      frameCanvas.height !== video.videoHeight
+    ) {
+      frameCanvas = document.createElement('canvas');
+      frameCanvas.width = video.videoWidth;
+      frameCanvas.height = video.videoHeight;
+    }
+    const fctx = frameCanvas.getContext('2d', { alpha: false });
+    fctx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+    state.afterImage = frameCanvas;
+    rebuildPreparedImage();
+    render();
+  }
+
+  function applyAfterVideoRange(rawStart, rawEnd, previewSec = null) {
+    const v = state.afterVideo;
+    if (!v || state.afterVideoDuration <= 0) return;
+
+    if (state.isPlaying || state.isRecording) {
+      stopPlayback();
+    }
+    if (state.phase !== 'idle') {
+      resetToInitialState();
+    }
+
+    const dur = state.afterVideoDuration;
+    const minLen = Math.min(0.1, dur);
+    const s = Math.max(0, Math.min(dur - minLen, Number.isFinite(rawStart) ? rawStart : 0));
+    const e = Math.max(s + minLen, Math.min(dur, Number.isFinite(rawEnd) ? rawEnd : dur));
+
+    state.afterVideoStartTime = s;
+    state.afterVideoEndTime = e;
+    state.afterVideoPlayDuration = e - s;
+
+    afterVideoStartNumber.max = Math.max(0, dur - minLen).toFixed(2);
+    afterVideoEndNumber.max = dur.toFixed(2);
+    afterVideoDurationNumber.max = Math.max(minLen, dur - s).toFixed(2);
+
+    afterVideoStartNumber.value = s.toFixed(2);
+    afterVideoEndNumber.value = e.toFixed(2);
+    afterVideoDurationNumber.value = state.afterVideoPlayDuration.toFixed(2);
+
+    drawAfterVideoTimeline();
+
+    if (previewSec !== null && Number.isFinite(previewSec)) {
+      const target = Math.max(0, Math.min(dur, previewSec));
+      try {
+        if (Math.abs(v.currentTime - target) > 0.005) {
+          v.currentTime = target;
+        } else if (state.afterVideoScrubMode === 'end' || state.afterVideoScrubMode === 'range') {
+          render();
+        } else {
+          captureAfterVideoFrame(v);
+        }
+      } catch (_) {
+        render();
+      }
+    }
+  }
+
+  function loadAfterMediaFile(file) {
+    if (!file) return;
+    if (file.type.startsWith('video/')) {
+      loadAfterVideoFile(file);
+    } else if (file.type.startsWith('image/')) {
+      loadAfterImageFile(file);
+    }
+  }
+
+  function loadAfterImageFile(file) {
+    if (!file || !file.type.startsWith('image/')) return;
+    stopPlayback();
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      clearAfterVideo();
+      state.afterImage = img;
+      state.afterMediaLabel = file.name;
+      afterMediaFileName.textContent = file.name;
+      rebuildPreparedImage();
+      updateUIStatus();
+      render();
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      alert('画像を読み込めませんでした。');
+    };
+    img.src = url;
+  }
+
+  function loadAfterVideoFile(file) {
+    if (!file || !file.type.startsWith('video/')) return;
+    stopPlayback();
+    afterMediaFileName.textContent = `${file.name} を読み込み中`;
+
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.playsInline = true;
+    video.setAttribute('playsinline', '');
+    video.setAttribute('webkit-playsinline', '');
+    video.preload = 'auto';
+    video.muted = true;
+    video.src = url;
+
+    let initialized = false;
+
+    const finalizeInitialLoad = () => {
+      if (initialized) return;
+      if (!video.videoWidth || !video.videoHeight) return;
+      initialized = true;
+
+      clearAfterVideo();
+      video.muted = false;
+      video.pause();
+
+      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+
+      video.addEventListener('ended', () => {
+        state.afterVideoEnded = true;
+      });
+
+      video.addEventListener('seeked', () => {
+        if (state.afterVideo !== video) return;
+        if (state.isScrubbingAfterVideo && (state.afterVideoScrubMode === 'end' || state.afterVideoScrubMode === 'range')) {
+          render();
+          drawAfterVideoTimeline();
+        } else if (state.phase === 'idle' || state.isScrubbingAfterVideo) {
+          captureAfterVideoFrame(video);
+          drawAfterVideoTimeline();
+        }
+      });
+
+      state.afterVideo = video;
+      state.afterVideoFile = file;
+      state.afterVideoUrl = url;
+      state.afterVideoDuration = duration;
+      state.afterVideoStartTime = 0;
+      state.afterVideoEndTime = duration;
+      state.afterVideoPlayDuration = duration;
+      state.isScrubbingAfterVideo = false;
+      state.afterVideoScrubMode = null;
+      state.afterMediaLabel = file.name;
+      afterMediaFileName.textContent = file.name;
+
+      afterVideoStartNumber.max = Math.max(0, duration - 0.1).toFixed(2);
+      afterVideoEndNumber.max = duration.toFixed(2);
+      afterVideoDurationNumber.max = duration.toFixed(2);
+      afterVideoStartNumber.value = '0.00';
+      afterVideoEndNumber.value = duration.toFixed(2);
+      afterVideoDurationNumber.value = duration.toFixed(2);
+      afterVideoTimelineSection.classList.toggle('hidden', duration <= 0);
+
+      soundEngine.connectVideoElement(video, 'after');
+      captureAfterVideoFrame(video);
+      updateUIStatus();
+      drawAfterVideoTimeline();
+    };
+
+    video.addEventListener('loadeddata', () => {
+      if (video.currentTime === 0 && video.readyState >= 2) {
+        finalizeInitialLoad();
+      } else {
+        try {
+          video.currentTime = 0;
+        } catch (_) {
+          finalizeInitialLoad();
+        }
+      }
+    }, { once: true });
+
+    video.addEventListener('seeked', () => {
+      finalizeInitialLoad();
+    }, { once: true });
+
+    video.addEventListener('error', () => {
+      if (!initialized) {
+        URL.revokeObjectURL(url);
+        afterMediaFileName.textContent = state.afterMediaLabel || '切替先を選ぶ';
+        alert('動画を読み込めませんでした。');
+      }
+    }, { once: true });
+
+    video.load();
+  }
+
+  function updateAudioPreviewButton(playing) {
+    btnPreviewAudio.textContent = playing ? '停止' : '試し聴き';
+  }
+
+  function applyAudioTrim(startSec, endSec) {
+    if (!soundEngine.hasSample()) return;
+    if (soundEngine.isPreviewing()) {
+      soundEngine.stopPreview();
+    }
+    soundEngine.setTrim(startSec, endSec);
+    trimStartInput.value = soundEngine.trimStart.toFixed(2);
+    trimEndInput.value = soundEngine.trimEnd.toFixed(2);
+    updateAudioDurationLabel();
+    soundEngine.drawWaveform(waveformCanvas, state.sliceCount);
+  }
+
+  async function loadAudioFile(file) {
+    if (!file) return;
+    soundEngine.stopPreview();
+    audioFileName.textContent = `${file.name} を読み込み中`;
+    try {
+      const info = await soundEngine.loadAudioFile(file);
+      audioFileName.textContent = info.name;
+
+      trimStartInput.max = Math.max(0, info.duration - 0.05).toFixed(2);
+      trimEndInput.max = info.duration.toFixed(2);
+      trimStartInput.value = '0.00';
+      trimEndInput.value = info.duration.toFixed(2);
+      audioLoadedSection.classList.remove('hidden');
+
+      const sampleOpt = soundModeSelect.querySelector('option[value="sample"]');
+      if (sampleOpt) sampleOpt.disabled = false;
+      soundModeSelect.value = 'sample';
+      soundEngine.setMode('sample');
+
+      updateAudioPreviewButton(false);
+      updateAudioDurationLabel();
+      soundEngine.drawWaveform(waveformCanvas, state.sliceCount);
+    } catch (err) {
+      console.error(err);
+      audioFileName.textContent = '音声を選ぶ';
+      alert('音声を読み込めませんでした。');
+    }
+  }
+
+  function updateAudioDurationLabel() {
+    if (!soundEngine.hasSample()) {
+      audioDurationInfo.textContent = '';
+      return;
+    }
+    const dur = soundEngine.getTrimDuration();
+    const perCellMs = (dur / state.sliceCount) * 1000;
+    audioDurationInfo.textContent = `${dur.toFixed(2)}s　1セル ${perCellMs.toFixed(0)}ms`;
+  }
+
+  // =========================================================================
+  // Event Listeners Setup
+  // =========================================================================
+  function initAlgorithmsSelect() {
+    algorithmSelect.innerHTML = '';
+    for (const algo of ALGORITHMS) {
+      const opt = document.createElement('option');
+      opt.value = algo.id;
+      opt.textContent = algo.name;
+      if (algo.id === state.algorithmId) opt.selected = true;
+      algorithmSelect.appendChild(opt);
+    }
+  }
+
+  function wireDropzone(el, inputEl, onFile) {
+    el.addEventListener('click', () => inputEl.click());
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        inputEl.click();
+      }
+    });
+    inputEl.addEventListener('change', (e) => {
+      if (e.target.files && e.target.files[0]) {
+        onFile(e.target.files[0]);
+      }
+      inputEl.value = '';
+    });
+    el.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      el.classList.add('dragover');
+    });
+    el.addEventListener('dragleave', () => el.classList.remove('dragover'));
+    el.addEventListener('drop', (e) => {
+      e.preventDefault();
+      el.classList.remove('dragover');
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+        onFile(e.dataTransfer.files[0]);
+      }
+    });
+  }
+
+  function bindEvents() {
+    // Tabs
+    for (const btn of tabButtons) {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        for (const b of tabButtons) {
+          const active = b.dataset.tab === target;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-selected', String(active));
+        }
+        for (const pane of tabPanes) {
+          pane.classList.toggle('is-active', pane.id === `tab-${target}`);
+        }
+        if (target === 'basic') {
+          soundEngine.drawWaveform(waveformCanvas, state.sliceCount);
+          drawVideoTimeline();
+          drawAfterVideoTimeline();
+        }
+      });
+    }
+
+    // Transport
+    btnPlayPause.addEventListener('click', () => {
+      if (state.isPlaying) {
+        pausePlayback();
+      } else {
+        startPlayback();
+      }
+    });
+
+    btnReset.addEventListener('click', () => {
+      stopPlayback();
+      resetToInitialState();
+    });
+
+    btnShuffle.addEventListener('click', () => {
+      regenerateShuffle(true);
+    });
+
+    btnExport.addEventListener('click', () => {
+      if (state.isRecording) {
+        abortRecording();
+      } else {
+        startExport();
+      }
+    });
+
+    btnCloseExport.addEventListener('click', () => {
+      exportCard.classList.add('hidden');
+      exportPreviewVideo.pause();
+    });
+
+    // Canvas click (when empty) & global drop (image or audio)
+    canvasWrapper.addEventListener('click', () => {
+      if (!state.sourceImage && !state.isRecording) {
+        imageInput.click();
+      }
+    });
+    canvasWrapper.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      canvasDropOverlay.classList.remove('hidden');
+    });
+    canvasWrapper.addEventListener('dragleave', (e) => {
+      if (!canvasWrapper.contains(e.relatedTarget)) {
+        canvasDropOverlay.classList.add('hidden');
+      }
+    });
+    canvasWrapper.addEventListener('drop', (e) => {
+      e.preventDefault();
+      canvasDropOverlay.classList.add('hidden');
+      const files = Array.from(e.dataTransfer.files || []);
+      for (const f of files) {
+        if (f.type.startsWith('image/') || f.type.startsWith('video/')) {
+          loadMediaFile(f);
+        } else if (f.type.startsWith('audio/')) {
+          loadAudioFile(f);
+        }
+      }
+    });
+
+    // Image / Video controls
+    wireDropzone(imageDropzone, imageInput, loadMediaFile);
+
+    // 動画タイムラインバー上での開始・終了ドラッグ選択
+    let videoAnchorSec = 0;
+
+    const getVideoTimelineMetrics = (e) => {
+      const rect = videoTimelineCanvas.getBoundingClientRect();
+      const width = Math.max(1, rect.width);
+      const x = Math.max(0, Math.min(width, e.clientX - rect.left));
+      const dur = state.videoDuration;
+      const sec = (x / width) * dur;
+      const startPx = dur > 0 ? (state.videoStartTime / dur) * width : 0;
+      const endPx = dur > 0 ? (state.videoEndTime / dur) * width : width;
+      return { x, sec, startPx, endPx, dur };
+    };
+
+    const endVideoTimelineDrag = () => {
+      if (!state.isScrubbingVideo) return;
+      const prevMode = state.videoScrubMode;
+      state.isScrubbingVideo = false;
+      state.videoScrubMode = null;
+
+      const v = state.sourceVideo;
+      if (!v) {
+        render();
+        return;
+      }
+
+      if (prevMode === 'end') {
+        // 終了フレームプレビューから開始位置のシャッフル状態へ戻す
+        try {
+          if (Math.abs(v.currentTime - state.videoStartTime) > 0.005) {
+            v.currentTime = state.videoStartTime;
+          }
+        } catch (_) {
+          // ignore
+        }
+        render();
+        drawVideoTimeline();
+      } else {
+        try {
+          if (Math.abs(v.currentTime - state.videoStartTime) > 0.005) {
+            v.currentTime = state.videoStartTime;
+          } else if (v.readyState >= 2) {
+            captureVideoFrame(v);
+          } else {
+            render();
+          }
+        } catch (_) {
+          render();
+        }
+        drawVideoTimeline();
+      }
+    };
+
+    videoTimelineCanvas.addEventListener('pointerdown', (e) => {
+      if (!state.sourceVideo || state.videoDuration <= 0) return;
+      const { x, sec, startPx, endPx } = getVideoTimelineMetrics(e);
+      const hitThreshold = e.pointerType === 'touch' ? 22 : 11;
+      const distStart = Math.abs(x - startPx);
+      const distEnd = Math.abs(x - endPx);
+
+      state.isScrubbingVideo = true;
+      if (distStart <= hitThreshold && distStart <= distEnd) {
+        state.videoScrubMode = 'start';
+        applyVideoRange(sec, state.videoEndTime, sec);
+      } else if (distEnd <= hitThreshold) {
+        state.videoScrubMode = 'end';
+        applyVideoRange(state.videoStartTime, sec, sec);
+      } else {
+        state.videoScrubMode = 'range';
+        videoAnchorSec = sec;
+        const v = state.sourceVideo;
+        try {
+          v.currentTime = sec;
+        } catch (_) {
+          // ignore
+        }
+        render();
+        drawVideoTimeline();
+      }
+
+      if (videoTimelineCanvas.setPointerCapture) {
+        videoTimelineCanvas.setPointerCapture(e.pointerId);
+      }
+      e.preventDefault();
+    });
+
+    videoTimelineCanvas.addEventListener('pointermove', (e) => {
+      if (!state.sourceVideo || state.videoDuration <= 0) return;
+      const { x, sec, startPx, endPx, dur } = getVideoTimelineMetrics(e);
+
+      if (!state.videoScrubMode) {
+        const nearHandle = Math.abs(x - startPx) <= 11 || Math.abs(x - endPx) <= 11;
+        videoTimelineCanvas.style.cursor = nearHandle ? 'ew-resize' : 'crosshair';
+        return;
+      }
+
+      const minLen = Math.min(0.1, dur);
+      if (state.videoScrubMode === 'start') {
+        const nextStart = Math.max(0, Math.min(state.videoEndTime - minLen, sec));
+        applyVideoRange(nextStart, state.videoEndTime, nextStart);
+      } else if (state.videoScrubMode === 'end') {
+        const nextEnd = Math.min(dur, Math.max(state.videoStartTime + minLen, sec));
+        applyVideoRange(state.videoStartTime, nextEnd, nextEnd);
+      } else if (state.videoScrubMode === 'range') {
+        const a = Math.min(videoAnchorSec, sec);
+        const b = Math.max(videoAnchorSec, sec);
+        if (b - a >= minLen) {
+          applyVideoRange(a, b, sec);
+        }
+      }
+    });
+
+    videoTimelineCanvas.addEventListener('pointerup', endVideoTimelineDrag);
+    videoTimelineCanvas.addEventListener('pointercancel', endVideoTimelineDrag);
+
+    videoStartNumber.addEventListener('change', () => {
+      state.isScrubbingVideo = false;
+      state.videoScrubMode = null;
+      const nextStart = parseFloat(videoStartNumber.value);
+      const nextEnd = Math.max(nextStart + 0.1, state.videoEndTime);
+      applyVideoRange(nextStart, nextEnd, nextStart);
+    });
+
+    videoEndNumber.addEventListener('change', () => {
+      state.isScrubbingVideo = false;
+      state.videoScrubMode = null;
+      const nextEnd = parseFloat(videoEndNumber.value);
+      applyVideoRange(state.videoStartTime, nextEnd, null);
+    });
+
+    videoDurationNumber.addEventListener('change', () => {
+      state.isScrubbingVideo = false;
+      state.videoScrubMode = null;
+      const dur = parseFloat(videoDurationNumber.value);
+      if (Number.isFinite(dur)) {
+        applyVideoRange(state.videoStartTime, state.videoStartTime + dur, null);
+      }
+    });
+
+    // Post-sort swap media controls
+    switchAfterSortCheck.addEventListener('change', () => {
+      state.switchAfterSort = switchAfterSortCheck.checked;
+      afterMediaSection.classList.toggle('hidden', !state.switchAfterSort);
+      if (state.switchAfterSort) {
+        drawAfterVideoTimeline();
+      }
+      updateUIStatus();
+      render();
+    });
+
+    wireDropzone(afterMediaDropzone, afterMediaInput, loadAfterMediaFile);
+
+    let afterVideoAnchorSec = 0;
+
+    const getAfterTimelineMetrics = (e) => {
+      const rect = afterVideoTimelineCanvas.getBoundingClientRect();
+      const width = Math.max(1, rect.width);
+      const x = Math.max(0, Math.min(width, e.clientX - rect.left));
+      const dur = state.afterVideoDuration;
+      const sec = (x / width) * dur;
+      const startPx = dur > 0 ? (state.afterVideoStartTime / dur) * width : 0;
+      const endPx = dur > 0 ? (state.afterVideoEndTime / dur) * width : width;
+      return { x, sec, startPx, endPx, dur };
+    };
+
+    const endAfterTimelineDrag = () => {
+      if (!state.isScrubbingAfterVideo) return;
+      const prevMode = state.afterVideoScrubMode;
+      state.isScrubbingAfterVideo = false;
+      state.afterVideoScrubMode = null;
+
+      const v = state.afterVideo;
+      if (!v) {
+        render();
+        return;
+      }
+
+      if (prevMode === 'end') {
+        try {
+          if (Math.abs(v.currentTime - state.afterVideoStartTime) > 0.005) {
+            v.currentTime = state.afterVideoStartTime;
+          }
+        } catch (_) {
+          // ignore
+        }
+        render();
+        drawAfterVideoTimeline();
+      } else {
+        try {
+          if (Math.abs(v.currentTime - state.afterVideoStartTime) > 0.005) {
+            v.currentTime = state.afterVideoStartTime;
+          } else if (v.readyState >= 2) {
+            captureAfterVideoFrame(v);
+          } else {
+            render();
+          }
+        } catch (_) {
+          render();
+        }
+        drawAfterVideoTimeline();
+      }
+    };
+
+    afterVideoTimelineCanvas.addEventListener('pointerdown', (e) => {
+      if (!state.afterVideo || state.afterVideoDuration <= 0) return;
+      const { x, sec, startPx, endPx } = getAfterTimelineMetrics(e);
+      const hitThreshold = e.pointerType === 'touch' ? 22 : 11;
+      const distStart = Math.abs(x - startPx);
+      const distEnd = Math.abs(x - endPx);
+
+      state.isScrubbingAfterVideo = true;
+      if (distStart <= hitThreshold && distStart <= distEnd) {
+        state.afterVideoScrubMode = 'start';
+        applyAfterVideoRange(sec, state.afterVideoEndTime, sec);
+      } else if (distEnd <= hitThreshold) {
+        state.afterVideoScrubMode = 'end';
+        applyAfterVideoRange(state.afterVideoStartTime, sec, sec);
+      } else {
+        state.afterVideoScrubMode = 'range';
+        afterVideoAnchorSec = sec;
+        const v = state.afterVideo;
+        try {
+          v.currentTime = sec;
+        } catch (_) {
+          // ignore
+        }
+        render();
+        drawAfterVideoTimeline();
+      }
+
+      if (afterVideoTimelineCanvas.setPointerCapture) {
+        afterVideoTimelineCanvas.setPointerCapture(e.pointerId);
+      }
+      e.preventDefault();
+    });
+
+    afterVideoTimelineCanvas.addEventListener('pointermove', (e) => {
+      if (!state.afterVideo || state.afterVideoDuration <= 0) return;
+      const { x, sec, startPx, endPx, dur } = getAfterTimelineMetrics(e);
+
+      if (!state.afterVideoScrubMode) {
+        const nearHandle = Math.abs(x - startPx) <= 11 || Math.abs(x - endPx) <= 11;
+        afterVideoTimelineCanvas.style.cursor = nearHandle ? 'ew-resize' : 'crosshair';
+        return;
+      }
+
+      const minLen = Math.min(0.1, dur);
+      if (state.afterVideoScrubMode === 'start') {
+        const nextStart = Math.max(0, Math.min(state.afterVideoEndTime - minLen, sec));
+        applyAfterVideoRange(nextStart, state.afterVideoEndTime, nextStart);
+      } else if (state.afterVideoScrubMode === 'end') {
+        const nextEnd = Math.min(dur, Math.max(state.afterVideoStartTime + minLen, sec));
+        applyAfterVideoRange(state.afterVideoStartTime, nextEnd, nextEnd);
+      } else if (state.afterVideoScrubMode === 'range') {
+        const a = Math.min(afterVideoAnchorSec, sec);
+        const b = Math.max(afterVideoAnchorSec, sec);
+        if (b - a >= minLen) {
+          applyAfterVideoRange(a, b, sec);
+        }
+      }
+    });
+
+    afterVideoTimelineCanvas.addEventListener('pointerup', endAfterTimelineDrag);
+    afterVideoTimelineCanvas.addEventListener('pointercancel', endAfterTimelineDrag);
+
+    afterVideoStartNumber.addEventListener('change', () => {
+      state.isScrubbingAfterVideo = false;
+      state.afterVideoScrubMode = null;
+      const nextStart = parseFloat(afterVideoStartNumber.value);
+      const nextEnd = Math.max(nextStart + 0.1, state.afterVideoEndTime);
+      applyAfterVideoRange(nextStart, nextEnd, nextStart);
+    });
+
+    afterVideoEndNumber.addEventListener('change', () => {
+      state.isScrubbingAfterVideo = false;
+      state.afterVideoScrubMode = null;
+      const nextEnd = parseFloat(afterVideoEndNumber.value);
+      applyAfterVideoRange(state.afterVideoStartTime, nextEnd, null);
+    });
+
+    afterVideoDurationNumber.addEventListener('change', () => {
+      state.isScrubbingAfterVideo = false;
+      state.afterVideoScrubMode = null;
+      const dur = parseFloat(afterVideoDurationNumber.value);
+      if (Number.isFinite(dur)) {
+        applyAfterVideoRange(state.afterVideoStartTime, state.afterVideoStartTime + dur, null);
+      }
+    });
+
+    imageFitSelect.addEventListener('change', () => {
+      state.imageFit = imageFitSelect.value;
+      rebuildPreparedImage();
+      render();
+    });
+
+    // Audio controls
+    wireDropzone(audioDropzone, audioInput, loadAudioFile);
+
+    btnPreviewAudio.addEventListener('click', () => {
+      if (soundEngine.isPreviewing()) {
+        soundEngine.stopPreview();
+      } else {
+        soundEngine.previewTrimmedSample(updateAudioPreviewButton);
+      }
+    });
+
+    btnClearAudio.addEventListener('click', () => {
+      soundEngine.clearSample();
+      updateAudioPreviewButton(false);
+      audioFileName.textContent = '音声を選ぶ';
+      audioLoadedSection.classList.add('hidden');
+      const sampleOpt = soundModeSelect.querySelector('option[value="sample"]');
+      if (sampleOpt) sampleOpt.disabled = true;
+      soundModeSelect.value = soundEngine.mode;
+      updateAudioDurationLabel();
+      soundEngine.drawWaveform(waveformCanvas, state.sliceCount);
+    });
+
+    const handleTrimChange = () => {
+      const s = parseFloat(trimStartInput.value) || 0;
+      const e = parseFloat(trimEndInput.value) || 0.1;
+      applyAudioTrim(s, e);
+    };
+    trimStartInput.addEventListener('change', handleTrimChange);
+    trimEndInput.addEventListener('change', handleTrimChange);
+
+    // 波形上での開始・終点ドラッグ選択
+    let waveDragMode = null; // 'start' | 'end' | 'range' | null
+    let waveAnchorSec = 0;
+
+    const getWaveMetrics = (e) => {
+      const rect = waveformCanvas.getBoundingClientRect();
+      const width = Math.max(1, rect.width);
+      const x = Math.max(0, Math.min(width, e.clientX - rect.left));
+      const dur = soundEngine.buffer ? soundEngine.buffer.duration : 0;
+      const sec = (x / width) * dur;
+      const startPx = dur > 0 ? (soundEngine.trimStart / dur) * width : 0;
+      const endPx = dur > 0 ? (soundEngine.trimEnd / dur) * width : width;
+      return { x, sec, startPx, endPx, dur };
+    };
+
+    waveformCanvas.addEventListener('pointerdown', (e) => {
+      if (!soundEngine.hasSample()) return;
+      const { x, sec, startPx, endPx } = getWaveMetrics(e);
+      const hitThreshold = e.pointerType === 'touch' ? 22 : 11;
+      const distStart = Math.abs(x - startPx);
+      const distEnd = Math.abs(x - endPx);
+
+      if (distStart <= hitThreshold && distStart <= distEnd) {
+        waveDragMode = 'start';
+      } else if (distEnd <= hitThreshold) {
+        waveDragMode = 'end';
+      } else {
+        waveDragMode = 'range';
+        waveAnchorSec = sec;
+      }
+
+      if (waveformCanvas.setPointerCapture) {
+        waveformCanvas.setPointerCapture(e.pointerId);
+      }
+      e.preventDefault();
+    });
+
+    waveformCanvas.addEventListener('pointermove', (e) => {
+      if (!soundEngine.hasSample()) return;
+      const { x, sec, startPx, endPx, dur } = getWaveMetrics(e);
+
+      if (!waveDragMode) {
+        const nearHandle = Math.abs(x - startPx) <= 11 || Math.abs(x - endPx) <= 11;
+        waveformCanvas.style.cursor = nearHandle ? 'ew-resize' : 'crosshair';
+        return;
+      }
+
+      if (waveDragMode === 'start') {
+        const nextStart = Math.max(0, Math.min(soundEngine.trimEnd - 0.05, sec));
+        applyAudioTrim(nextStart, soundEngine.trimEnd);
+      } else if (waveDragMode === 'end') {
+        const nextEnd = Math.min(dur, Math.max(soundEngine.trimStart + 0.05, sec));
+        applyAudioTrim(soundEngine.trimStart, nextEnd);
+      } else if (waveDragMode === 'range') {
+        const a = Math.min(waveAnchorSec, sec);
+        const b = Math.max(waveAnchorSec, sec);
+        if (b - a >= 0.05) {
+          applyAudioTrim(a, b);
+        }
+      }
+    });
+
+    const endWaveDrag = () => {
+      waveDragMode = null;
+    };
+    waveformCanvas.addEventListener('pointerup', endWaveDrag);
+    waveformCanvas.addEventListener('pointercancel', endWaveDrag);
+
+    slicePlayModeSelect.addEventListener('change', () => {
+      soundEngine.setSlicePlayMode(slicePlayModeSelect.value);
+    });
+
+    soundModeSelect.addEventListener('change', () => {
+      soundEngine.setMode(soundModeSelect.value);
+    });
+
+    volumeSlider.addEventListener('input', () => {
+      const val = parseInt(volumeSlider.value, 10);
+      volumeValue.textContent = `${val}%`;
+      soundEngine.setVolume(val / 100);
+    });
+
+    // Sort controls
+    algorithmSelect.addEventListener('change', () => {
+      state.algorithmId = algorithmSelect.value;
+      updateHeaderBadges();
+      regenerateShuffle(false);
+    });
+
+    const applySliceCount = (rawVal) => {
+      const clamped = Math.max(2, Math.min(512, parseInt(rawVal, 10) || 48));
+      state.sliceCount = clamped;
+      sliceCountRange.value = String(Math.min(256, clamped));
+      sliceCountNumber.value = String(clamped);
+      updateHeaderBadges();
+      updateAudioDurationLabel();
+      regenerateShuffle(true);
+    };
+    sliceCountRange.addEventListener('input', () => applySliceCount(sliceCountRange.value));
+    sliceCountNumber.addEventListener('change', () => applySliceCount(sliceCountNumber.value));
+
+    shufflePatternSelect.addEventListener('change', () => {
+      state.shufflePattern = shufflePatternSelect.value;
+      regenerateShuffle(true);
+    });
+
+    speedModeSelect.addEventListener('change', () => {
+      state.speedMode = speedModeSelect.value;
+      const isDuration = state.speedMode === 'duration';
+      targetDurationField.classList.toggle('hidden', !isDuration);
+      stepsPerSecField.classList.toggle('hidden', isDuration);
+    });
+
+    targetDurationSlider.addEventListener('input', () => {
+      state.targetDuration = parseFloat(targetDurationSlider.value);
+      targetDurationValue.textContent = state.targetDuration.toFixed(1);
+    });
+
+    stepsPerSecSlider.addEventListener('input', () => {
+      state.stepsPerSec = parseInt(stepsPerSecSlider.value, 10);
+      stepsPerSecValue.textContent = String(state.stepsPerSec);
+    });
+
+    includeCompareCheck.addEventListener('change', () => {
+      state.includeCompare = includeCompareCheck.checked;
+      regenerateShuffle(false);
+    });
+
+    sweepDurationSlider.addEventListener('input', () => {
+      state.sweepDuration = parseFloat(sweepDurationSlider.value);
+      sweepDurationValue.textContent = state.sweepDuration.toFixed(1);
+    });
+
+    syncSweepAudioCheck.addEventListener('change', () => {
+      state.syncSweepAudio = syncSweepAudioCheck.checked;
+    });
+
+    // Output / Resolution controls
+    const applyResolution = (w, h, syncPreset = true) => {
+      if (state.isRecording) return;
+      const cw = Math.max(160, Math.min(3840, Math.round(w / 2) * 2));
+      const ch = Math.max(160, Math.min(2160, Math.round(h / 2) * 2));
+      state.width = cw;
+      state.height = ch;
+      widthInput.value = String(cw);
+      heightInput.value = String(ch);
+
+      if (syncPreset) {
+        const key = `${cw}x${ch}`;
+        const exists = Array.from(resolutionPresetSelect.options).some((o) => o.value === key);
+        resolutionPresetSelect.value = exists ? key : 'custom';
+      }
+
+      updateHeaderBadges();
+      rebuildPreparedImage();
+      render();
+    };
+
+    resolutionPresetSelect.addEventListener('change', () => {
+      const val = resolutionPresetSelect.value;
+      if (val === 'custom') return;
+      const [w, h] = val.split('x').map((n) => parseInt(n, 10));
+      applyResolution(w, h, false);
+    });
+
+    widthInput.addEventListener('change', () => {
+      applyResolution(parseInt(widthInput.value, 10) || 1280, state.height, true);
+    });
+    heightInput.addEventListener('change', () => {
+      applyResolution(state.width, parseInt(heightInput.value, 10) || 720, true);
+    });
+
+    fpsSelect.addEventListener('change', () => {
+      state.fps = parseInt(fpsSelect.value, 10) || 60;
+      updateHeaderBadges();
+    });
+
+    introDelayInput.addEventListener('change', () => {
+      state.introDelay = Math.max(0, Math.min(5, parseFloat(introDelayInput.value) || 0));
+      introDelayInput.value = state.introDelay.toFixed(1);
+    });
+
+    outroDelayInput.addEventListener('change', () => {
+      state.outroDelay = Math.max(0, Math.min(5, parseFloat(outroDelayInput.value) || 0));
+      outroDelayInput.value = state.outroDelay.toFixed(1);
+    });
+
+    highlightOpacitySlider.addEventListener('input', () => {
+      const val = parseInt(highlightOpacitySlider.value, 10);
+      highlightOpacityValue.textContent = String(val);
+      state.highlightOpacity = val / 100;
+      render();
+    });
+
+    exportFormatSelect.addEventListener('change', () => {
+      state.exportFormat = exportFormatSelect.value;
+    });
+
+    showGridCheck.addEventListener('change', () => {
+      state.showGrid = showGridCheck.checked;
+      render();
+    });
+
+    // Keyboard shortcut: Space to Play/Pause
+    window.addEventListener('keydown', (e) => {
+      if (
+        e.code === 'Space' &&
+        !['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(document.activeElement?.tagName)
+      ) {
+        e.preventDefault();
+        if (!state.isRecording) {
+          btnPlayPause.click();
+        }
+      }
+    });
+  }
+
+  // =========================================================================
+  // Bootstrap
+  // =========================================================================
+  function init() {
+    initAlgorithmsSelect();
+    bindEvents();
+
+    updateHeaderBadges();
+    syncActionAvailability();
+    rebuildPreparedImage();
+    regenerateShuffle(true);
+    soundEngine.drawWaveform(waveformCanvas, state.sliceCount);
+
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => {
+        if (!state.sourceImage) render();
+      });
+    }
+  }
+
+  init();
+})();
