@@ -27,6 +27,13 @@
     }
 
     ensureContext() {
+      if (typeof navigator !== 'undefined' && navigator.audioSession) {
+        try {
+          navigator.audioSession.type = 'playback';
+        } catch (_) {
+          // ignore
+        }
+      }
       if (!this.ctx) {
         const AudioCtx = root.AudioContext || root.webkitAudioContext;
         this.ctx = new AudioCtx();
@@ -48,10 +55,42 @@
         this.masterGain.connect(this.mediaDest);
       }
       if (this.ctx.state === 'suspended') {
-        this.ctx.resume();
+        this.ctx.resume().catch(() => {});
       }
       this._attachPendingVideos();
       return this.ctx;
+    }
+
+    /**
+     * iOS Safari 対策：クリック等のユーザージェスチャー内で同期的に AudioContext をアンロックする
+     */
+    unlockSync() {
+      const ctx = this.ensureContext();
+      try {
+        const buf = ctx.createBuffer(1, 1, ctx.sampleRate || 48000);
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        src.start(0);
+      } catch (_) {
+        // ignore
+      }
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      return ctx;
+    }
+
+    async ensureRunning() {
+      const ctx = this.ensureContext();
+      if (ctx.state === 'suspended') {
+        try {
+          await ctx.resume();
+        } catch (_) {
+          // ignore
+        }
+      }
+      return ctx;
     }
 
     connectVideoElement(videoEl, key = 'main') {
@@ -162,15 +201,17 @@
     }
 
     /**
-     * 録画用の Audio MediaStream を返す。無音キープアライブでタイムスタンプのズレを防ぐ。
+     * 録画用の Audio MediaStream を返す。
+     * iOS Safari の無音トラック最適化バグ対策として 0 ゲインの OscillatorNode でストリームをアクティブ維持する。
      */
     startRecordingStream() {
       const ctx = this.ensureContext();
       if (!this.keepAliveSource) {
         const silentGain = ctx.createGain();
-        silentGain.gain.value = 0;
-        const src = ctx.createConstantSource();
-        src.offset.value = 0;
+        // -86dB（聴感上は完全無音、WebKit の無音トラック自動破棄バグを回避する非ゼロ信号）
+        silentGain.gain.value = 0.00005;
+        const src = ctx.createOscillator();
+        src.frequency.value = 20;
         src.connect(silentGain);
         silentGain.connect(this.mediaDest);
         src.start();

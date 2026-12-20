@@ -364,7 +364,7 @@
   // =========================================================================
   function startPlayback() {
     if (!state.sourceImage) return;
-    soundEngine.ensureContext();
+    soundEngine.unlockSync();
     if (state.phase === 'done' || state.phase === 'idle') {
       resetToInitialState();
       state.phase = state.introDelay > 0 ? 'intro' : 'sorting';
@@ -1015,11 +1015,47 @@
     return { mime: '', ext: 'webm' };
   }
 
+  function warmUpVideoForIOS(video, startTime) {
+    if (!video) return;
+    try {
+      const prevMuted = video.muted;
+      video.muted = true;
+      const p = video.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          video.pause();
+          video.muted = prevMuted;
+          try {
+            video.currentTime = startTime || 0;
+          } catch (_) {
+            // ignore
+          }
+        }).catch(() => {
+          video.muted = prevMuted;
+        });
+      } else {
+        video.pause();
+        video.muted = prevMuted;
+      }
+    } catch (_) {
+      // ignore
+    }
+  }
+
   async function startExport() {
     if (!state.sourceImage) return;
 
+    // iOS Safari 対策：await より前のクリック同期タイミング内で AudioContext をアンロックする
+    const audioCtx = soundEngine.unlockSync();
+
     stopPlayback();
     resetToInitialState();
+
+    const post = getActivePostVideo();
+    const preferOffline = window.VideoExporter && window.VideoExporter.isSupported();
+    if (!preferOffline && post && post.video) {
+      warmUpVideoForIOS(post.video, post.startTime);
+    }
 
     state.recordingAborted = false;
     state.isRecording = true;
@@ -1030,11 +1066,8 @@
     initExportSortProgress();
     setRecordingUI(true);
 
-    // WebCodecs が使える環境では REC なしの高速オフライン書き出しを使用（デフォルトで X/Twitter 互換の軽量 MP4 を優先）
-    const preferOffline = window.VideoExporter && window.VideoExporter.isSupported();
-
+    // WebCodecs（VideoEncoder + AudioEncoder）が使える環境では REC なしの高速オフライン書き出しを使用
     if (preferOffline) {
-      const post = getActivePostVideo();
       try {
         const result = await window.VideoExporter.exportOfflineVideo({
           width: state.width,
@@ -1065,6 +1098,7 @@
           trimStart: soundEngine.trimStart,
           trimEnd: soundEngine.trimEnd,
           slicePlayMode: soundEngine.slicePlayMode,
+          audioContext: audioCtx,
           onProgress: (p) => updateExportSortProgress(p),
           isAborted: () => state.recordingAborted,
         });
@@ -1085,12 +1119,16 @@
       }
     }
 
-    // フォールバック（WebCodecs非対応ブラウザ時。軽量ビットレート・MP4優先で書き出し）
+    // フォールバック（iOS 17/18 Safari 等 AudioEncoder 非対応環境向け：軽量ビットレート・MP4優先）
     if (typeof MediaRecorder === 'undefined') {
       state.isRecording = false;
       setRecordingUI(false);
       alert('このブラウザは動画書き出しに対応していません。');
       return;
+    }
+
+    if (preferOffline) {
+      await soundEngine.ensureRunning();
     }
 
     const chosen = chooseMimeType(state.exportFormat);
@@ -1124,6 +1162,15 @@
       recorder = new MediaRecorder(combinedStream);
     }
 
+    if (recorder.mimeType) {
+      state.recordingMime = recorder.mimeType;
+      if (recorder.mimeType.includes('mp4')) {
+        state.recordingExt = 'mp4';
+      } else if (recorder.mimeType.includes('webm')) {
+        state.recordingExt = 'webm';
+      }
+    }
+
     recorder.ondataavailable = (e) => {
       if (e.data && e.data.size > 0) {
         state.recordedChunks.push(e.data);
@@ -1140,7 +1187,7 @@
         return;
       }
 
-      const blobType = state.recordingMime || 'video/webm';
+      const blobType = state.recordingMime || (state.recordingExt === 'mp4' ? 'video/mp4' : 'video/webm');
       const blob = new Blob(state.recordedChunks, { type: blobType });
       const durSec = (performance.now() - state.recordingStartTime) / 1000;
       showExportResult(blob, state.recordingExt, durSec);
@@ -1148,7 +1195,7 @@
 
     state.mediaRecorder = recorder;
     render();
-    recorder.start(100);
+    recorder.start(1000);
     startPlayback();
   }
 
@@ -2301,6 +2348,7 @@
     wireDropzone(audioDropzone, audioInput, loadAudioFile);
 
     btnPreviewAudio.addEventListener('click', () => {
+      soundEngine.unlockSync();
       if (soundEngine.isPreviewing()) {
         soundEngine.stopPreview();
       } else {

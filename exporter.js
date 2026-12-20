@@ -84,6 +84,118 @@
     return new Uint8Array([b0, b1]);
   }
 
+  /**
+   * WebKit Bug 302253 対策:
+   * Safari の AAC AudioEncoder は 2 バイトの AudioSpecificConfig ではなく
+   * 壊れた巨大 esds ラッパーを description に返すことがあるため、
+   * 厳密に 2 バイト AAC-LC 以外は必ず自前の正確な 2 バイト ASC を使う。
+   */
+  function normalizeAudioSpecificConfig(desc, sampleRate, channels) {
+    const fallback = buildAudioSpecificConfig(sampleRate, channels);
+    if (!desc || desc.byteLength !== 2) {
+      return fallback;
+    }
+    const bytes = desc instanceof Uint8Array ? desc : new Uint8Array(desc);
+    // AAC-LC (audioObjectType === 2) かつ期待する sampleRate/channel ビットと一致するか検証
+    if (bytes[0] === fallback[0] && (bytes[1] & 0xf8) === (fallback[1] & 0xf8)) {
+      return bytes;
+    }
+    return fallback;
+  }
+
+  /**
+   * 万が一 ADTS ヘッダ付きで AAC チャンクが返った場合に raw AAC へ変換する
+   */
+  function stripAdtsHeaderIfPresent(data) {
+    if (!data || data.byteLength <= 7) return data;
+    if (data[0] === 0xff && (data[1] & 0xf6) === 0xf0) {
+      const frameLen = ((data[3] & 0x03) << 11) | (data[4] << 3) | ((data[5] & 0xe0) >>> 5);
+      if (frameLen === data.byteLength) {
+        const hasCrc = (data[1] & 0x01) === 0;
+        const headerLen = hasCrc ? 9 : 7;
+        if (data.byteLength > headerLen) {
+          return data.subarray(headerLen);
+        }
+      }
+    }
+    return data;
+  }
+
+  function isAnnexBData(data) {
+    if (!data || data.byteLength < 4) return false;
+    return (
+      (data[0] === 0 && data[1] === 0 && data[2] === 1) ||
+      (data[0] === 0 && data[1] === 0 && data[2] === 0 && data[3] === 1)
+    );
+  }
+
+  function splitAnnexBNals(data) {
+    const nals = [];
+    const len = data.byteLength;
+    let i = 0;
+    const findStart = (pos) => {
+      for (let p = pos; p + 2 < len; p++) {
+        if (data[p] === 0 && data[p + 1] === 0) {
+          if (data[p + 2] === 1) return { pos: p, scLen: 3 };
+          if (p + 3 < len && data[p + 2] === 0 && data[p + 3] === 1) return { pos: p, scLen: 4 };
+        }
+      }
+      return null;
+    };
+    let cur = findStart(i);
+    while (cur) {
+      const nalStart = cur.pos + cur.scLen;
+      const next = findStart(nalStart);
+      const nalEnd = next ? next.pos : len;
+      if (nalEnd > nalStart) {
+        nals.push(data.subarray(nalStart, nalEnd));
+      }
+      cur = next;
+    }
+    return nals;
+  }
+
+  function buildAvcCFromNals(sps, pps) {
+    if (!sps || !pps || sps.byteLength < 4) return null;
+    return concatBytes([
+      new Uint8Array([1, sps[1], sps[2], sps[3], 0xff, 0xe1]),
+      u16(sps.byteLength),
+      sps,
+      new Uint8Array([1]),
+      u16(pps.byteLength),
+      pps,
+    ]);
+  }
+
+  function convertAnnexBChunksToAvcc(videoChunks, existingAvcC) {
+    let avcC = existingAvcC && existingAvcC.byteLength > 0 ? existingAvcC : null;
+    let sps = null;
+    let pps = null;
+    const converted = videoChunks.map((c) => {
+      if (!isAnnexBData(c.data)) return c;
+      const nals = splitAnnexBNals(c.data);
+      const parts = [];
+      for (const nal of nals) {
+        const nalType = nal[0] & 0x1f;
+        if (nalType === 7) {
+          sps = nal;
+        } else if (nalType === 8) {
+          pps = nal;
+        } else {
+          parts.push(u32(nal.byteLength), nal);
+        }
+      }
+      if (!avcC && sps && pps) {
+        avcC = buildAvcCFromNals(sps, pps);
+      }
+      return {
+        ...c,
+        data: parts.length > 0 ? concatBytes(parts) : c.data,
+      };
+    });
+    return { videoChunks: converted, avcC };
+  }
+
   function buildEsdsBox(audioSpecificConfig, bitrate = 192000) {
     const decSpec = encodeDescriptor(0x05, audioSpecificConfig);
     const decCfgBody = concatBytes([
@@ -318,10 +430,7 @@
     let audioStsc = null;
     let audioStsz = null;
     if (hasAudio) {
-      const asc =
-        audioSpecificConfig && audioSpecificConfig.byteLength > 0
-          ? new Uint8Array(audioSpecificConfig)
-          : buildAudioSpecificConfig(audioSampleRate, audioChannels);
+      const asc = normalizeAudioSpecificConfig(audioSpecificConfig, audioSampleRate, audioChannels);
       const mp4aEntry = mp4Box(
         'mp4a',
         new Uint8Array(6), // reserved
@@ -771,6 +880,7 @@
 
     const sampleRate = audioBuffer.sampleRate;
     const channels = Math.min(2, audioBuffer.numberOfChannels);
+    const isAac = codec === 'mp4a.40.2';
     const config = {
       codec,
       sampleRate,
@@ -791,6 +901,7 @@
     const chunks = [];
     let codecPrivate = null;
     let encoderError = null;
+    const defaultChunkDurUs = isAac ? Math.round((1024 / sampleRate) * 1_000_000) : 20000;
 
     const encoder = new AudioEncoder({
       output: (chunk, meta) => {
@@ -801,11 +912,22 @@
               ? new Uint8Array(desc)
               : new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength);
         }
-        const data = new Uint8Array(chunk.byteLength);
+        let data = new Uint8Array(chunk.byteLength);
         chunk.copyTo(data);
+        if (isAac) {
+          data = stripAdtsHeaderIfPresent(data);
+        }
+        const ts =
+          Number.isFinite(chunk.timestamp) && chunk.timestamp >= 0
+            ? chunk.timestamp
+            : chunks.length * defaultChunkDurUs;
+        const dur =
+          Number.isFinite(chunk.duration) && chunk.duration > 0
+            ? chunk.duration
+            : defaultChunkDurUs;
         chunks.push({
-          timestampUs: chunk.timestamp,
-          durationUs: chunk.duration || 0,
+          timestampUs: ts,
+          durationUs: dur,
           data,
         });
       },
@@ -819,7 +941,7 @@
     const ch0 = audioBuffer.getChannelData(0);
     const ch1 = channels > 1 ? audioBuffer.getChannelData(1) : ch0;
     const totalFrames = audioBuffer.length;
-    const frameBlock = codec === 'mp4a.40.2' ? 1024 * 4 : 4800;
+    const frameBlock = isAac ? 1024 : 4800;
 
     for (let offset = 0; offset < totalFrames; offset += frameBlock) {
       if (onAbortCheck && onAbortCheck()) {
@@ -828,11 +950,13 @@
       }
       if (encoderError) throw encoderError;
 
-      const count = Math.min(frameBlock, totalFrames - offset);
+      const rawCount = Math.min(frameBlock, totalFrames - offset);
+      // AAC では Safari WebCodecs のアライメント要件に合わせて 1024 サンプルにゼロパディング
+      const count = isAac ? 1024 : rawCount;
       const planar = new Float32Array(count * channels);
-      planar.set(ch0.subarray(offset, offset + count), 0);
+      planar.set(ch0.subarray(offset, offset + rawCount), 0);
       if (channels > 1) {
-        planar.set(ch1.subarray(offset, offset + count), count);
+        planar.set(ch1.subarray(offset, offset + rawCount), count);
       }
 
       const audioData = new AudioData({
@@ -883,7 +1007,36 @@
 
     const bitrate = calcTargetVideoBitrate(width, height, fps);
 
+    const probeAac = async () => {
+      if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+        return null;
+      }
+      const combos = [
+        { sampleRate: 48000, bitrate: 192000 },
+        { sampleRate: 48000, bitrate: 128000 },
+        { sampleRate: 44100, bitrate: 192000 },
+        { sampleRate: 44100, bitrate: 128000 },
+      ];
+      for (const c of combos) {
+        try {
+          const res = await AudioEncoder.isConfigSupported({
+            codec: 'mp4a.40.2',
+            sampleRate: c.sampleRate,
+            numberOfChannels: 2,
+            bitrate: c.bitrate,
+          });
+          if (res && res.supported) return c;
+        } catch (_) {
+          // try next
+        }
+      }
+      return null;
+    };
+
     const tryMp4 = async () => {
+      const aac = await probeAac();
+      if (!aac) return null;
+
       // Bフレームを抑止し X (Twitter) / iOS / Android 互換性最大化の H.264 AVCC
       const h264Candidates = [
         'avc1.64002a', // High L4.2 (1080p60)
@@ -894,48 +1047,65 @@
         'avc1.42001f', // Baseline L3.1
       ];
 
-      // AAC サポート確認
-      let aacSupported = false;
-      if (typeof AudioEncoder !== 'undefined') {
-        try {
-          const aRes = await AudioEncoder.isConfigSupported({
-            codec: 'mp4a.40.2',
-            sampleRate: 48000,
-            numberOfChannels: 2,
-            bitrate: 192000,
-          });
-          aacSupported = Boolean(aRes && aRes.supported);
-        } catch (_) {
-          aacSupported = false;
-        }
-      }
-
-      if (!aacSupported) return null;
-
       for (const codec of h264Candidates) {
-        const cfg = {
-          codec,
-          width,
-          height,
-          framerate: fps,
-          bitrate,
-          bitrateMode: 'variable',
-          latencyMode: 'realtime',
-          avc: { format: 'avc' },
-        };
-        try {
-          const res = await VideoEncoder.isConfigSupported(cfg);
-          if (res && res.supported) {
-            return { container: 'mp4', videoConfig: cfg, audioCodec: 'mp4a.40.2', audioBitrate: 192000 };
+        const variants = [
+          {
+            codec,
+            width,
+            height,
+            framerate: fps,
+            bitrate,
+            bitrateMode: 'variable',
+            latencyMode: 'realtime',
+            avc: { format: 'avc' },
+          },
+          {
+            codec,
+            width,
+            height,
+            framerate: fps,
+            bitrate,
+            avc: { format: 'avc' },
+          },
+        ];
+        for (const cfg of variants) {
+          try {
+            const res = await VideoEncoder.isConfigSupported(cfg);
+            if (res && res.supported) {
+              return {
+                container: 'mp4',
+                videoConfig: cfg,
+                audioCodec: 'mp4a.40.2',
+                audioSampleRate: aac.sampleRate,
+                audioBitrate: aac.bitrate,
+              };
+            }
+          } catch (_) {
+            // try next
           }
-        } catch (_) {
-          // try next
         }
       }
       return null;
     };
 
     const tryWebm = async () => {
+      // 音声エンコーダが未実装な環境（iOS 17/18 Safari等）で無音 WebM になるのを防ぐ
+      let opusSupported = false;
+      if (typeof AudioEncoder !== 'undefined' && typeof AudioData !== 'undefined') {
+        try {
+          const aRes = await AudioEncoder.isConfigSupported({
+            codec: 'opus',
+            sampleRate: 48000,
+            numberOfChannels: 2,
+            bitrate: 192000,
+          });
+          opusSupported = Boolean(aRes && aRes.supported);
+        } catch (_) {
+          opusSupported = false;
+        }
+      }
+      if (!opusSupported) return null;
+
       const vpCandidates = [
         { codec: 'vp09.00.31.08', webmId: 'V_VP9' },
         { codec: 'vp09.00.10.08', webmId: 'V_VP9' },
@@ -953,7 +1123,14 @@
         try {
           const res = await VideoEncoder.isConfigSupported(cfg);
           if (res && res.supported) {
-            return { container: 'webm', webmId: c.webmId, videoConfig: cfg, audioCodec: 'opus', audioBitrate: 192000 };
+            return {
+              container: 'webm',
+              webmId: c.webmId,
+              videoConfig: cfg,
+              audioCodec: 'opus',
+              audioSampleRate: 48000,
+              audioBitrate: 192000,
+            };
           }
         } catch (_) {
           // try next
@@ -1037,6 +1214,7 @@
       trimStart,
       trimEnd,
       slicePlayMode,
+      audioContext = null,
       onProgress,
       isAborted,
     } = params;
@@ -1107,16 +1285,17 @@
 
     const totalFrames = Math.max(1, introFrames + sortFrames + sweepFrames + fadeFrames + videoFrames + outroFrames);
     const totalDuration = totalFrames * dt;
+    const audioSampleRate = pipeline.audioSampleRate || 48000;
 
-    // 2. 動画本編の音声デコード
+    // 2. 動画本編の音声デコード（iOS Safari 対策：既存 AudioContext または OfflineAudioContext でデコード）
     let videoAudioBuffer = null;
     if (hasVideo && sourceVideoFile) {
       try {
-        const AudioCtx = root.AudioContext || root.webkitAudioContext;
-        const tmpCtx = new AudioCtx();
         const ab = await sourceVideoFile.arrayBuffer();
-        videoAudioBuffer = await tmpCtx.decodeAudioData(ab);
-        await tmpCtx.close();
+        const decodeTarget =
+          audioContext ||
+          new (root.OfflineAudioContext || root.webkitOfflineAudioContext)(2, 1, audioSampleRate);
+        videoAudioBuffer = await decodeTarget.decodeAudioData(ab.slice(0));
       } catch (_) {
         videoAudioBuffer = null;
       }
@@ -1130,7 +1309,7 @@
 
     const renderedAudio = await renderOfflineAudioBuffer({
       totalDuration,
-      sampleRate: 48000,
+      sampleRate: audioSampleRate,
       soundMode,
       volume,
       sampleBuffer,
@@ -1156,6 +1335,10 @@
       pipeline.audioBitrate,
       isAborted
     );
+    const expectAudio = (soundMode !== 'none' || Boolean(videoAudioBuffer)) && volume > 0.001;
+    if (expectAudio && (!encodedAudio.supported || encodedAudio.chunks.length === 0)) {
+      throw new Error('AUDIO_ENCODE_EMPTY');
+    }
     checkAbort();
     report(0.18);
 
@@ -1181,6 +1364,7 @@
     const videoChunks = [];
     let videoDecoderDesc = null;
     let encoderError = null;
+    const frameDurationUs = Math.round(1_000_000 / fps);
 
     const videoEncoder = new VideoEncoder({
       output: (chunk, meta) => {
@@ -1194,8 +1378,8 @@
         const data = new Uint8Array(chunk.byteLength);
         chunk.copyTo(data);
         videoChunks.push({
-          timestampUs: chunk.timestamp,
-          durationUs: chunk.duration || 0,
+          timestampUs: Number.isFinite(chunk.timestamp) ? chunk.timestamp : videoChunks.length * frameDurationUs,
+          durationUs: Number.isFinite(chunk.duration) && chunk.duration > 0 ? chunk.duration : frameDurationUs,
           isKeyframe: chunk.type === 'key',
           data,
         });
@@ -1215,7 +1399,6 @@
     let curStepIdx = 0;
     let curStepAcc = 0;
     const alpha = highlightOpacity;
-    const frameDurationUs = Math.round(1_000_000 / fps);
     const keyframeInterval = Math.max(1, fps * 2);
 
     const drawSlices = (activeCompare, activeWrite, phase, sweepIndex, fadeProgress) => {
@@ -1388,17 +1571,18 @@
     report(0.98);
 
     if (pipeline.container === 'mp4') {
-      if (!videoDecoderDesc || videoDecoderDesc.byteLength === 0) {
+      const normalized = convertAnnexBChunksToAvcc(videoChunks, videoDecoderDesc);
+      if (!normalized.avcC || normalized.avcC.byteLength === 0) {
         throw new Error('MP4_MISSING_AVCC');
       }
       const mp4Bytes = muxMP4({
         width,
         height,
         fps,
-        videoChunks,
-        videoAvcC: videoDecoderDesc,
+        videoChunks: normalized.videoChunks,
+        videoAvcC: normalized.avcC,
         audioChunks: encodedAudio.chunks,
-        audioSampleRate: 48000,
+        audioSampleRate,
         audioChannels: renderedAudio ? Math.min(2, renderedAudio.numberOfChannels) : 2,
         audioSpecificConfig: encodedAudio.codecPrivate,
         audioBitrate: pipeline.audioBitrate,
@@ -1419,7 +1603,7 @@
       videoCodecId: pipeline.webmId,
       videoChunks,
       audioChunks: encodedAudio.chunks,
-      audioSampleRate: 48000,
+      audioSampleRate,
       audioChannels: renderedAudio ? Math.min(2, renderedAudio.numberOfChannels) : 2,
       audioCodecPrivate: encodedAudio.codecPrivate,
       durationMs: Math.round(totalDuration * 1000),
@@ -1435,10 +1619,15 @@
 
   const api = {
     isSupported: () =>
-      typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined',
+      typeof VideoEncoder !== 'undefined' &&
+      typeof VideoFrame !== 'undefined' &&
+      typeof AudioEncoder !== 'undefined' &&
+      typeof AudioData !== 'undefined',
     exportOfflineVideo,
     muxMP4,
     muxWebM,
+    normalizeAudioSpecificConfig,
+    stripAdtsHeaderIfPresent,
     calcTargetVideoBitrate,
   };
 
