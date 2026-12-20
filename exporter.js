@@ -84,20 +84,62 @@
     return new Uint8Array([b0, b1]);
   }
 
+  function readDescriptorLength(bytes, offset) {
+    let len = 0;
+    let pos = offset;
+    for (let i = 0; i < 4 && pos < bytes.byteLength; i++) {
+      const b = bytes[pos++];
+      len = (len << 7) | (b & 0x7f);
+      if ((b & 0x80) === 0) {
+        return { len, nextPos: pos };
+      }
+    }
+    return null;
+  }
+
   /**
    * WebKit Bug 302253 対策:
-   * Safari の AAC AudioEncoder は 2 バイトの AudioSpecificConfig ではなく
-   * 壊れた巨大 esds ラッパーを description に返すことがあるため、
-   * 厳密に 2 バイト AAC-LC 以外は必ず自前の正確な 2 バイト ASC を使う。
+   * Safari の AAC AudioEncoder は ES_Descriptor (tag 0x03) ラッパーをそのまま
+   * description に返すことがあるため、内部の tag 0x05 (DecoderSpecificInfo) を抽出する。
    */
+  function extractAscFromEsDescriptor(bytes) {
+    if (!bytes || bytes.byteLength < 6 || bytes[0] !== 0x03) return null;
+    const esLen = readDescriptorLength(bytes, 1);
+    if (!esLen) return null;
+    let pos = esLen.nextPos;
+    if (pos + 3 > bytes.byteLength) return null;
+    const flags = bytes[pos + 2];
+    pos += 3; // ES_ID (2) + flags (1)
+    if (flags & 0x80) pos += 2; // streamDependenceFlag
+    if (flags & 0x40) {
+      if (pos >= bytes.byteLength) return null;
+      pos += 1 + bytes[pos]; // URL_Flag
+    }
+    if (flags & 0x20) pos += 2; // OCRstreamFlag
+    if (pos >= bytes.byteLength || bytes[pos] !== 0x04) return null;
+    const decLen = readDescriptorLength(bytes, pos + 1);
+    if (!decLen) return null;
+    pos = decLen.nextPos + 13; // DecoderConfigDescriptor 固定ヘッダ 13B
+    if (pos >= bytes.byteLength || bytes[pos] !== 0x05) return null;
+    const ascLen = readDescriptorLength(bytes, pos + 1);
+    if (!ascLen || ascLen.len < 2 || ascLen.nextPos + ascLen.len > bytes.byteLength) return null;
+    return bytes.slice(ascLen.nextPos, ascLen.nextPos + ascLen.len);
+  }
+
   function normalizeAudioSpecificConfig(desc, sampleRate, channels) {
     const fallback = buildAudioSpecificConfig(sampleRate, channels);
-    if (!desc || desc.byteLength !== 2) {
+    if (!desc || desc.byteLength < 2) {
       return fallback;
     }
-    const bytes = desc instanceof Uint8Array ? desc : new Uint8Array(desc);
+    let bytes = desc instanceof Uint8Array ? desc : new Uint8Array(desc);
+    if (bytes[0] === 0x03 && bytes.byteLength > 2) {
+      const extracted = extractAscFromEsDescriptor(bytes);
+      if (extracted && extracted.byteLength >= 2) {
+        bytes = extracted;
+      }
+    }
     // AAC-LC (audioObjectType === 2) かつ期待する sampleRate/channel ビットと一致するか検証
-    if (bytes[0] === fallback[0] && (bytes[1] & 0xf8) === (fallback[1] & 0xf8)) {
+    if (bytes.byteLength >= 2 && bytes.byteLength <= 5 && bytes[0] === fallback[0] && (bytes[1] & 0xf8) === (fallback[1] & 0xf8)) {
       return bytes;
     }
     return fallback;
@@ -310,7 +352,10 @@
       encodeAscii('mp41')
     );
 
-    const hasAudio = Boolean(audioChunks && audioChunks.length > 0);
+    const validAudioChunks = Array.isArray(audioChunks)
+      ? audioChunks.filter((c) => c && c.data && c.data.byteLength > 0)
+      : [];
+    const hasAudio = validAudioChunks.length > 0;
 
     // インターリーブ順（タイムスタンプ昇順）にサンプルを並べて mdat 内相対オフセットを計算
     const interleaved = [];
@@ -318,14 +363,14 @@
       interleaved.push({ kind: 'v', idx: i, ts: videoChunks[i].timestampUs, data: videoChunks[i].data });
     }
     if (hasAudio) {
-      for (let i = 0; i < audioChunks.length; i++) {
-        interleaved.push({ kind: 'a', idx: i, ts: audioChunks[i].timestampUs, data: audioChunks[i].data });
+      for (let i = 0; i < validAudioChunks.length; i++) {
+        interleaved.push({ kind: 'a', idx: i, ts: validAudioChunks[i].timestampUs, data: validAudioChunks[i].data });
       }
     }
     interleaved.sort((a, b) => a.ts - b.ts || (a.kind === 'v' ? -1 : 1));
 
     const videoRelOffsets = new Array(videoChunks.length);
-    const audioRelOffsets = hasAudio ? new Array(audioChunks.length) : [];
+    const audioRelOffsets = hasAudio ? new Array(validAudioChunks.length) : [];
     const mdatParts = [];
     let relCursor = 0;
 
@@ -368,22 +413,15 @@
 
     const videoDurationMs = Math.max(1, Math.round((videoTotalTicks / videoTimescale) * 1000));
 
-    // Audio timing (sampleRate timescale, AAC-LC = 1024 samples per frame)
+    // Audio timing (sampleRate timescale, AAC-LC は常に 1024 samples/frame)
     const audioTimescale = audioSampleRate;
     const audioDeltas = [];
     const audioSizes = [];
     let audioTotalTicks = 0;
     if (hasAudio) {
-      for (let i = 0; i < audioChunks.length; i++) {
-        const c = audioChunks[i];
-        let delta = 1024;
-        if (i + 1 < audioChunks.length) {
-          const d = Math.round(((audioChunks[i + 1].timestampUs - c.timestampUs) * audioTimescale) / 1_000_000);
-          if (d > 0) delta = d;
-        } else if (c.durationUs && c.durationUs > 0) {
-          const d = Math.round((c.durationUs * audioTimescale) / 1_000_000);
-          if (d > 0) delta = d;
-        }
+      for (let i = 0; i < validAudioChunks.length; i++) {
+        const c = validAudioChunks[i];
+        const delta = 1024;
         audioDeltas.push(delta);
         audioTotalTicks += delta;
         audioSizes.push(c.data.byteLength);
@@ -873,7 +911,306 @@
     return await ctx.startRendering();
   }
 
-  async function encodeAudioBuffer(audioBuffer, codec, bitrate, onAbortCheck) {
+  function isSafariWebKit() {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent || '';
+    if (/iPhone|iPad|iPod/i.test(ua)) return true;
+    return /AppleWebKit/i.test(ua) && !/Chrome|CriOS|FxiOS|EdgiOS|Edg|OPR|Android/i.test(ua);
+  }
+
+  function clampSample(v) {
+    if (!Number.isFinite(v)) return 0;
+    if (v > 0.98) return 0.98;
+    if (v < -0.98) return -0.98;
+    return v;
+  }
+
+  /**
+   * チャンネル別 Float32Array から指定フォーマットの AudioData 用バッファを生成する。
+   * NaN / Infinity / 過大ピークを [-0.98, 0.98] にクランプし、端数はゼロパディングする。
+   */
+  function packAudioSamples(ch0, ch1, offset, rawCount, count, channels, format) {
+    if (format === 's16') {
+      const buf = new Int16Array(count * channels);
+      if (channels === 1) {
+        for (let i = 0; i < rawCount; i++) {
+          buf[i] = Math.round(clampSample(ch0[offset + i]) * 32767);
+        }
+      } else {
+        for (let i = 0; i < rawCount; i++) {
+          buf[i * 2] = Math.round(clampSample(ch0[offset + i]) * 32767);
+          buf[i * 2 + 1] = Math.round(clampSample(ch1[offset + i]) * 32767);
+        }
+      }
+      return buf;
+    }
+
+    if (format === 'f32') {
+      const buf = new Float32Array(count * channels);
+      if (channels === 1) {
+        for (let i = 0; i < rawCount; i++) {
+          buf[i] = clampSample(ch0[offset + i]);
+        }
+      } else {
+        for (let i = 0; i < rawCount; i++) {
+          buf[i * 2] = clampSample(ch0[offset + i]);
+          buf[i * 2 + 1] = clampSample(ch1[offset + i]);
+        }
+      }
+      return buf;
+    }
+
+    // default: 'f32-planar'
+    const buf = new Float32Array(count * channels);
+    for (let i = 0; i < rawCount; i++) {
+      buf[i] = clampSample(ch0[offset + i]);
+    }
+    if (channels > 1) {
+      for (let i = 0; i < rawCount; i++) {
+        buf[count + i] = clampSample(ch1[offset + i]);
+      }
+    }
+    return buf;
+  }
+
+  let cachedVerifiedAacConfig = undefined;
+
+  /**
+   * 440Hz サイン波を実際に AudioEncoder -> AudioDecoder でループバック検証し、
+   * Safari / iOS でホワイトノイズ化・爆音化・無音化しない入力フォーマット（f32 / s16 / f32-planar）を自動選定する。
+   */
+  async function verifyAacEncoderFormat({ sampleRate, channels, bitrate, inputFormat }) {
+    const config = {
+      codec: 'mp4a.40.2',
+      sampleRate,
+      numberOfChannels: channels,
+      bitrate,
+      aac: { format: 'aac' },
+    };
+
+    let support = null;
+    try {
+      support = await AudioEncoder.isConfigSupported(config);
+    } catch (_) {
+      support = null;
+    }
+    if (!support || !support.supported) {
+      return null;
+    }
+
+    const blocks = 6;
+    const totalFrames = blocks * 1024;
+    const sine = new Float32Array(totalFrames);
+    for (let i = 0; i < totalFrames; i++) {
+      sine[i] = 0.25 * Math.sin((2 * Math.PI * 440 * i) / sampleRate);
+    }
+
+    const chunks = [];
+    let descBytes = null;
+    let outSampleRate = sampleRate;
+    let outChannels = channels;
+    let encErr = null;
+    const defaultDurUs = Math.round((1024 / sampleRate) * 1_000_000);
+
+    const encoder = new AudioEncoder({
+      output: (chunk, meta) => {
+        if (meta && meta.decoderConfig) {
+          if (meta.decoderConfig.sampleRate) outSampleRate = meta.decoderConfig.sampleRate;
+          if (meta.decoderConfig.numberOfChannels) outChannels = meta.decoderConfig.numberOfChannels;
+          if (!descBytes && meta.decoderConfig.description) {
+            const d = meta.decoderConfig.description;
+            descBytes =
+              d instanceof ArrayBuffer
+                ? new Uint8Array(d)
+                : new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+          }
+        }
+        if (!chunk.byteLength) return;
+        let data = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(data);
+        data = stripAdtsHeaderIfPresent(data);
+        if (data.byteLength > 0) {
+          chunks.push({
+            timestampUs:
+              Number.isFinite(chunk.timestamp) && chunk.timestamp >= 0
+                ? chunk.timestamp
+                : chunks.length * defaultDurUs,
+            durationUs:
+              Number.isFinite(chunk.duration) && chunk.duration > 0
+                ? chunk.duration
+                : defaultDurUs,
+            data,
+          });
+        }
+      },
+      error: (err) => {
+        encErr = err;
+      },
+    });
+
+    try {
+      encoder.configure(config);
+      for (let b = 0; b < blocks; b++) {
+        if (encErr) throw encErr;
+        const offset = b * 1024;
+        const packed = packAudioSamples(sine, sine, offset, 1024, 1024, channels, inputFormat);
+        const ad = new AudioData({
+          format: inputFormat,
+          sampleRate,
+          numberOfFrames: 1024,
+          numberOfChannels: channels,
+          timestamp: Math.round((offset / sampleRate) * 1_000_000),
+          data: packed,
+        });
+        encoder.encode(ad);
+        ad.close();
+      }
+      await encoder.flush();
+    } catch (_) {
+      try {
+        if (encoder.state !== 'closed') encoder.close();
+      } catch (_) {}
+      return null;
+    }
+    try {
+      if (encoder.state !== 'closed') encoder.close();
+    } catch (_) {}
+
+    if (encErr || chunks.length < 3) return null;
+
+    // AudioDecoder が使えない環境ではエンコード成功をもって OK とする
+    if (typeof AudioDecoder === 'undefined' || typeof EncodedAudioChunk === 'undefined') {
+      return { sampleRate: outSampleRate, channels: outChannels, bitrate, inputFormat };
+    }
+
+    const asc = normalizeAudioSpecificConfig(descBytes, outSampleRate, outChannels);
+    const decConfig = {
+      codec: 'mp4a.40.2',
+      sampleRate: outSampleRate,
+      numberOfChannels: outChannels,
+      description: asc,
+    };
+
+    try {
+      const decSup = await AudioDecoder.isConfigSupported(decConfig);
+      if (!decSup || !decSup.supported) {
+        return { sampleRate: outSampleRate, channels: outChannels, bitrate, inputFormat };
+      }
+    } catch (_) {
+      return { sampleRate: outSampleRate, channels: outChannels, bitrate, inputFormat };
+    }
+
+    const decodedParts = [];
+    let decodedTotal = 0;
+    let decErr = null;
+
+    const decoder = new AudioDecoder({
+      output: (audioData) => {
+        try {
+          const n = audioData.numberOfFrames;
+          const ch = Math.max(1, audioData.numberOfChannels || 1);
+          const fmt = audioData.format || 'f32-planar';
+          if (n > 0) {
+            // WebKit Bug 302521 回避: copyTo でフォーマット変換を要求せずネイティブ形式で読み出す
+            const plane = new Float32Array(n);
+            if (fmt === 'f32-planar') {
+              audioData.copyTo(plane, { planeIndex: 0 });
+            } else if (fmt === 'f32') {
+              const tmp = new Float32Array(n * ch);
+              audioData.copyTo(tmp, { planeIndex: 0 });
+              for (let i = 0; i < n; i++) plane[i] = tmp[i * ch];
+            } else if (fmt === 's16-planar') {
+              const tmp = new Int16Array(n);
+              audioData.copyTo(tmp, { planeIndex: 0 });
+              for (let i = 0; i < n; i++) plane[i] = tmp[i] / 32768;
+            } else if (fmt === 's16') {
+              const tmp = new Int16Array(n * ch);
+              audioData.copyTo(tmp, { planeIndex: 0 });
+              for (let i = 0; i < n; i++) plane[i] = tmp[i * ch] / 32768;
+            } else {
+              audioData.copyTo(plane, { planeIndex: 0, format: 'f32-planar' });
+            }
+            decodedParts.push(plane);
+            decodedTotal += n;
+          }
+        } catch (err) {
+          decErr = err;
+        } finally {
+          audioData.close();
+        }
+      },
+      error: (err) => {
+        decErr = err;
+      },
+    });
+
+    try {
+      decoder.configure(decConfig);
+      for (const c of chunks) {
+        if (decErr) throw decErr;
+        decoder.decode(
+          new EncodedAudioChunk({
+            type: 'key',
+            timestamp: c.timestampUs,
+            duration: c.durationUs,
+            data: c.data,
+          })
+        );
+      }
+      await decoder.flush();
+    } catch (_) {
+      try {
+        if (decoder.state !== 'closed') decoder.close();
+      } catch (_) {}
+      return null;
+    }
+    try {
+      if (decoder.state !== 'closed') decoder.close();
+    } catch (_) {}
+
+    if (decErr || decodedTotal < 1024) return null;
+
+    const flat = new Float32Array(decodedTotal);
+    let pos = 0;
+    for (const part of decodedParts) {
+      flat.set(part, pos);
+      pos += part.length;
+    }
+
+    // プライミング遅延・先頭無音（WebKit Bug 328491）を飛ばして定常区間の RMS / ピーク / ゼロ交差率を検証
+    const start = Math.min(Math.floor(decodedTotal * 0.45), Math.max(0, decodedTotal - 1024));
+    const end = Math.min(decodedTotal, start + 2048);
+    const len = end - start;
+    if (len < 256) return null;
+
+    let sumSq = 0;
+    let peak = 0;
+    let crossings = 0;
+    let prev = flat[start];
+    for (let i = start; i < end; i++) {
+      const v = flat[i];
+      if (!Number.isFinite(v)) return null;
+      const av = Math.abs(v);
+      if (av > peak) peak = av;
+      sumSq += v * v;
+      if (i > start && ((prev < 0 && v >= 0) || (prev >= 0 && v < 0))) {
+        crossings++;
+      }
+      prev = v;
+    }
+    const rms = Math.sqrt(sumSq / len);
+    const zcr = crossings / len;
+
+    // 440Hz サイン波 (amp=0.25) の期待値: rms≒0.177, peak≒0.25, zcr≒0.018〜0.020
+    // ホワイトノイズ (zcr≒0.50) や爆音クリップ (peak>0.65 / rms>0.40) や無音 (rms<0.04) を確実に弾く
+    if (rms < 0.04 || rms > 0.40 || peak > 0.65 || zcr < 0.004 || zcr > 0.08) {
+      return null;
+    }
+
+    return { sampleRate: outSampleRate, channels: outChannels, bitrate, inputFormat };
+  }
+
+  async function encodeAudioBuffer(audioBuffer, codec, bitrate, onAbortCheck, inputFormat = 'f32-planar') {
     if (!audioBuffer || typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
       return { chunks: [], codecPrivate: null, supported: false };
     }
@@ -887,6 +1224,9 @@
       numberOfChannels: channels,
       bitrate,
     };
+    if (isAac) {
+      config.aac = { format: 'aac' };
+    }
 
     let support = null;
     try {
@@ -900,23 +1240,31 @@
 
     const chunks = [];
     let codecPrivate = null;
+    let outSampleRate = sampleRate;
+    let outChannels = channels;
     let encoderError = null;
     const defaultChunkDurUs = isAac ? Math.round((1024 / sampleRate) * 1_000_000) : 20000;
 
     const encoder = new AudioEncoder({
       output: (chunk, meta) => {
-        if (!codecPrivate && meta && meta.decoderConfig && meta.decoderConfig.description) {
-          const desc = meta.decoderConfig.description;
-          codecPrivate =
-            desc instanceof ArrayBuffer
-              ? new Uint8Array(desc)
-              : new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength);
+        if (meta && meta.decoderConfig) {
+          if (meta.decoderConfig.sampleRate) outSampleRate = meta.decoderConfig.sampleRate;
+          if (meta.decoderConfig.numberOfChannels) outChannels = meta.decoderConfig.numberOfChannels;
+          if (!codecPrivate && meta.decoderConfig.description) {
+            const desc = meta.decoderConfig.description;
+            codecPrivate =
+              desc instanceof ArrayBuffer
+                ? new Uint8Array(desc)
+                : new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength);
+          }
         }
+        if (!chunk.byteLength) return;
         let data = new Uint8Array(chunk.byteLength);
         chunk.copyTo(data);
         if (isAac) {
           data = stripAdtsHeaderIfPresent(data);
         }
+        if (!data || data.byteLength === 0) return;
         const ts =
           Number.isFinite(chunk.timestamp) && chunk.timestamp >= 0
             ? chunk.timestamp
@@ -953,19 +1301,15 @@
       const rawCount = Math.min(frameBlock, totalFrames - offset);
       // AAC では Safari WebCodecs のアライメント要件に合わせて 1024 サンプルにゼロパディング
       const count = isAac ? 1024 : rawCount;
-      const planar = new Float32Array(count * channels);
-      planar.set(ch0.subarray(offset, offset + rawCount), 0);
-      if (channels > 1) {
-        planar.set(ch1.subarray(offset, offset + rawCount), count);
-      }
+      const packed = packAudioSamples(ch0, ch1, offset, rawCount, count, channels, inputFormat);
 
       const audioData = new AudioData({
-        format: 'f32-planar',
+        format: inputFormat,
         sampleRate,
         numberOfFrames: count,
         numberOfChannels: channels,
         timestamp: Math.round((offset / sampleRate) * 1_000_000),
-        data: planar,
+        data: packed,
       });
 
       encoder.encode(audioData);
@@ -980,7 +1324,13 @@
     encoder.close();
     if (encoderError) throw encoderError;
 
-    return { chunks, codecPrivate, supported: true };
+    return {
+      chunks,
+      codecPrivate,
+      sampleRate: outSampleRate,
+      channels: outChannels,
+      supported: true,
+    };
   }
 
   /**
@@ -1011,25 +1361,36 @@
       if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
         return null;
       }
+      if (cachedVerifiedAacConfig !== undefined) {
+        return cachedVerifiedAacConfig;
+      }
       const combos = [
         { sampleRate: 48000, bitrate: 192000 },
         { sampleRate: 48000, bitrate: 128000 },
         { sampleRate: 44100, bitrate: 192000 },
         { sampleRate: 44100, bitrate: 128000 },
       ];
+      // CoreAudio/iOS Safari は interleaved (f32 / s16) が最も安定。実際にループバック検証して
+      // ホワイトノイズ化・無音化しない形式のみ採用する。
+      const inputFormats = isSafariWebKit()
+        ? ['f32', 's16', 'f32-planar']
+        : ['f32-planar', 'f32', 's16'];
+
       for (const c of combos) {
-        try {
-          const res = await AudioEncoder.isConfigSupported({
-            codec: 'mp4a.40.2',
+        for (const inputFormat of inputFormats) {
+          const verified = await verifyAacEncoderFormat({
             sampleRate: c.sampleRate,
-            numberOfChannels: 2,
+            channels: 2,
             bitrate: c.bitrate,
+            inputFormat,
           });
-          if (res && res.supported) return c;
-        } catch (_) {
-          // try next
+          if (verified) {
+            cachedVerifiedAacConfig = verified;
+            return verified;
+          }
         }
       }
+      cachedVerifiedAacConfig = null;
       return null;
     };
 
@@ -1037,15 +1398,24 @@
       const aac = await probeAac();
       if (!aac) return null;
 
-      // Bフレームを抑止し X (Twitter) / iOS / Android 互換性最大化の H.264 AVCC
-      const h264Candidates = [
-        'avc1.64002a', // High L4.2 (1080p60)
-        'avc1.4d002a', // Main L4.2
-        'avc1.42002a', // Baseline L4.2
-        'avc1.640028', // High L4.0 (720p60 / 1080p30)
-        'avc1.4d001f', // Main L3.1
-        'avc1.42001f', // Baseline L3.1
-      ];
+      // WebKit では High Profile でエンコーダがストールする既知問題があるため Constrained Baseline を優先
+      const h264Candidates = isSafariWebKit()
+        ? [
+            'avc1.42e02a', // Constrained Baseline L4.2
+            'avc1.42e028', // Constrained Baseline L4.0
+            'avc1.42002a', // Baseline L4.2
+            'avc1.42001f', // Baseline L3.1
+            'avc1.4d002a', // Main L4.2
+            'avc1.64002a', // High L4.2
+          ]
+        : [
+            'avc1.64002a', // High L4.2 (1080p60)
+            'avc1.4d002a', // Main L4.2
+            'avc1.42002a', // Baseline L4.2
+            'avc1.640028', // High L4.0 (720p60 / 1080p30)
+            'avc1.4d001f', // Main L3.1
+            'avc1.42001f', // Baseline L3.1
+          ];
 
       for (const codec of h264Candidates) {
         const variants = [
@@ -1078,6 +1448,7 @@
                 audioCodec: 'mp4a.40.2',
                 audioSampleRate: aac.sampleRate,
                 audioBitrate: aac.bitrate,
+                audioInputFormat: aac.inputFormat,
               };
             }
           } catch (_) {
@@ -1333,7 +1704,8 @@
       renderedAudio,
       pipeline.audioCodec,
       pipeline.audioBitrate,
-      isAborted
+      isAborted,
+      pipeline.audioInputFormat || 'f32-planar'
     );
     const expectAudio = (soundMode !== 'none' || Boolean(videoAudioBuffer)) && volume > 0.001;
     if (expectAudio && (!encodedAudio.supported || encodedAudio.chunks.length === 0)) {
@@ -1582,8 +1954,8 @@
         videoChunks: normalized.videoChunks,
         videoAvcC: normalized.avcC,
         audioChunks: encodedAudio.chunks,
-        audioSampleRate,
-        audioChannels: renderedAudio ? Math.min(2, renderedAudio.numberOfChannels) : 2,
+        audioSampleRate: encodedAudio.sampleRate || audioSampleRate,
+        audioChannels: encodedAudio.channels || (renderedAudio ? Math.min(2, renderedAudio.numberOfChannels) : 2),
         audioSpecificConfig: encodedAudio.codecPrivate,
         audioBitrate: pipeline.audioBitrate,
         durationMs: Math.round(totalDuration * 1000),
@@ -1626,8 +1998,10 @@
     exportOfflineVideo,
     muxMP4,
     muxWebM,
+    extractAscFromEsDescriptor,
     normalizeAudioSpecificConfig,
     stripAdtsHeaderIfPresent,
+    packAudioSamples,
     calcTargetVideoBitrate,
   };
 

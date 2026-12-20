@@ -983,14 +983,27 @@
     exportCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
+  function isSafariWebKit() {
+    const ua = navigator.userAgent || '';
+    if (/iPhone|iPad|iPod/i.test(ua)) return true;
+    return /AppleWebKit/i.test(ua) && !/Chrome|CriOS|FxiOS|EdgiOS|Edg|OPR|Android/i.test(ua);
+  }
+
   function chooseMimeType(pref) {
     if (typeof MediaRecorder === 'undefined') return null;
 
-    const mp4Candidates = [
-      { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
-      { mime: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
-      { mime: 'video/mp4', ext: 'mp4' },
-    ];
+    const safari = isSafariWebKit();
+    const mp4Candidates = safari
+      ? [
+          { mime: 'video/mp4', ext: 'mp4' },
+          { mime: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
+          { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
+        ]
+      : [
+          { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
+          { mime: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
+          { mime: 'video/mp4', ext: 'mp4' },
+        ];
     const webmCandidates = [
       { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
       { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
@@ -1127,10 +1140,10 @@
       return;
     }
 
-    if (preferOffline) {
-      await soundEngine.ensureRunning();
-    }
+    // AudioContext が完全に running に遷移してから MediaRecorder へ接続する（iOS Safari 無音・ノイズ対策）
+    await soundEngine.ensureRunning();
 
+    const safari = isSafariWebKit();
     const chosen = chooseMimeType(state.exportFormat);
     state.recordingMime = chosen.mime;
     state.recordingExt = chosen.ext;
@@ -1147,10 +1160,10 @@
       ? window.VideoExporter.calcTargetVideoBitrate(state.width, state.height, state.fps)
       : 2_500_000;
 
-    const recOptions = {
-      videoBitsPerSecond,
-      audioBitsPerSecond: 192_000,
-    };
+    // iOS Safari では audioBitsPerSecond を強制指定すると CoreAudio と不整合を起こすことがあるため省略
+    const recOptions = safari
+      ? { videoBitsPerSecond }
+      : { videoBitsPerSecond, audioBitsPerSecond: 192_000 };
     if (chosen.mime) {
       recOptions.mimeType = chosen.mime;
     }
@@ -1195,7 +1208,12 @@
 
     state.mediaRecorder = recorder;
     render();
-    recorder.start(1000);
+    // iOS Safari の video/mp4 は timeslice 分割でチャンク破損・ノイズ化することがあるため一括書き出し
+    if (safari) {
+      recorder.start();
+    } else {
+      recorder.start(1000);
+    }
     startPlayback();
   }
 

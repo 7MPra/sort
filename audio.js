@@ -66,16 +66,16 @@
      */
     unlockSync() {
       const ctx = this.ensureContext();
-      try {
-        const buf = ctx.createBuffer(1, 1, ctx.sampleRate || 48000);
-        const src = ctx.createBufferSource();
-        src.buffer = buf;
-        src.connect(ctx.destination);
-        src.start(0);
-      } catch (_) {
-        // ignore
-      }
-      if (ctx.state === 'suspended') {
+      if (ctx.state !== 'running') {
+        try {
+          const buf = ctx.createBuffer(1, 1, ctx.sampleRate || 48000);
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(ctx.destination);
+          src.start(0);
+        } catch (_) {
+          // ignore
+        }
         ctx.resume().catch(() => {});
       }
       return ctx;
@@ -208,8 +208,8 @@
       const ctx = this.ensureContext();
       if (!this.keepAliveSource) {
         const silentGain = ctx.createGain();
-        // -86dB（聴感上は完全無音、WebKit の無音トラック自動破棄バグを回避する非ゼロ信号）
-        silentGain.gain.value = 0.00005;
+        // -94dB（聴感上は完全無音、WebKit の無音トラック自動破棄バグを回避する非ゼロ信号）
+        silentGain.gain.value = 0.00002;
         const src = ctx.createOscillator();
         src.frequency.value = 20;
         src.connect(silentGain);
