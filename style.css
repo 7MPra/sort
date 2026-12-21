@@ -297,6 +297,46 @@ html, body {
   background: var(--ink-deep);
 }
 
+/* 書き出し診断ログ（枠線なし・純白フラット面） */
+.export-log {
+  margin-top: 20px;
+  background: var(--surface-white);
+  padding: 16px;
+}
+
+.export-log-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.export-log-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ink-deep);
+}
+
+.export-log-output {
+  margin: 0;
+  padding: 12px;
+  max-height: 240px;
+  overflow: auto;
+  background: var(--ink-deep);
+  color: #E5E5E5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  -webkit-overflow-scrolling: touch;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 /* ==========================================================================
    ボタン（枠線なし完全フラット色面・0px鋭角）
    ========================================================================== */

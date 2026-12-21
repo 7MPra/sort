@@ -38,6 +38,10 @@
   const btnDownloadVideo = document.getElementById('btnDownloadVideo');
   const btnCloseExport = document.getElementById('btnCloseExport');
   const exportPreviewVideo = document.getElementById('exportPreviewVideo');
+  const exportLogCard = document.getElementById('exportLogCard');
+  const exportLogOutput = document.getElementById('exportLogOutput');
+  const btnCopyExportLog = document.getElementById('btnCopyExportLog');
+  const btnCloseExportLog = document.getElementById('btnCloseExportLog');
 
   // Image / Video controls
   const imageDropzone = document.getElementById('imageDropzone');
@@ -428,6 +432,19 @@
     if (state.isRecording && state.mediaRecorder) {
       const pct = parseFloat(progressFill.style.width) || 0;
       updateExportSortProgress(pct / 100);
+      if (state.lastMrPhase !== state.phase) {
+        state.lastMrPhase = state.phase;
+        exportLogger.log('mr-phase', `phase -> ${state.phase}`, { pct: +pct.toFixed(1), step: `${state.stepIndex}/${state.steps.length}` });
+      }
+      if (!state.lastMrLogAt || now - state.lastMrLogAt >= 1000) {
+        state.lastMrLogAt = now;
+        exportLogger.log('mr-tick', 'progress', {
+          phase: state.phase,
+          pct: +pct.toFixed(1),
+          mrState: state.mediaRecorder.state,
+          chunks: state.recordedChunks.length,
+        });
+      }
     }
 
     if (state.isPlaying) {
@@ -967,7 +984,107 @@
   // =========================================================================
   // Video Export (RECなし・WebCodecsオフライン書き出し + フォールバック)
   // =========================================================================
+  // =========================================================================
+  // Export Diagnostic Logger (画面出力 + Console + ハートビート監視)
+  // =========================================================================
+  const exportLogger = (() => {
+    let lines = [];
+    let startAt = 0;
+    let lastLogAt = 0;
+    let heartbeatTimer = null;
+
+    const safeSerialize = (data) => {
+      if (data === undefined || data === null) return '';
+      if (typeof data === 'string') return data;
+      try {
+        return JSON.stringify(data, (_k, v) => {
+          if (v instanceof Error) {
+            return { name: v.name, message: v.message };
+          }
+          return v;
+        });
+      } catch (_) {
+        return String(data);
+      }
+    };
+
+    const flushDom = () => {
+      if (!exportLogOutput) return;
+      exportLogOutput.textContent = lines.join('\n');
+      exportLogOutput.scrollTop = exportLogOutput.scrollHeight;
+    };
+
+    const log = (area, msg, data) => {
+      const now = performance.now();
+      if (!startAt) startAt = now;
+      lastLogAt = now;
+      const rel = ((now - startAt) / 1000).toFixed(3);
+      const extra = data !== undefined ? ` ${safeSerialize(data)}` : '';
+      const line = `[+${rel}s] [${area}] ${msg}${extra}`;
+      lines.push(line);
+      if (lines.length > 800) {
+        lines = [...lines.slice(0, 80), '... (truncated) ...', ...lines.slice(-700)];
+      }
+      window.__SORT_EXPORT_LOGS__ = lines;
+      try {
+        console.log('[SORT-EXPORT]', line);
+      } catch (_) {
+        // ignore
+      }
+      flushDom();
+    };
+
+    const stopHeartbeat = () => {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+
+    const startHeartbeat = () => {
+      stopHeartbeat();
+      heartbeatTimer = setInterval(() => {
+        if (!state.isRecording) {
+          stopHeartbeat();
+          return;
+        }
+        const idleMs = Math.round(performance.now() - lastLogAt);
+        if (idleMs >= 2000) {
+          log('heartbeat', `no log for ${idleMs}ms`, {
+            phase: state.phase,
+            isPlaying: state.isPlaying,
+            hasMR: Boolean(state.mediaRecorder),
+            mrState: state.mediaRecorder ? state.mediaRecorder.state : null,
+            mrChunks: state.recordedChunks ? state.recordedChunks.length : 0,
+            pct: progressFill ? progressFill.style.width : '',
+            vis: document.visibilityState,
+          });
+        }
+      }, 2000);
+    };
+
+    const reset = () => {
+      stopHeartbeat();
+      lines = [];
+      startAt = performance.now();
+      lastLogAt = startAt;
+      window.__SORT_EXPORT_LOGS__ = lines;
+      if (exportLogCard) exportLogCard.classList.remove('hidden');
+      flushDom();
+    };
+
+    const getText = () => lines.join('\n');
+
+    return { reset, log, startHeartbeat, stopHeartbeat, getText };
+  })();
+
   function showExportResult(blob, ext, durationSec) {
+    exportLogger.log('result', 'showExportResult', {
+      ext,
+      bytes: blob ? blob.size : 0,
+      type: blob ? blob.type : '',
+      durationSec: +durationSec.toFixed(2),
+    });
     if (state.recordingUrl) {
       URL.revokeObjectURL(state.recordingUrl);
     }
@@ -1061,30 +1178,76 @@
   async function startExport() {
     if (!state.sourceImage) return;
 
+    exportLogger.reset();
+    exportLogger.log('env', 'startExport clicked', {
+      ua: navigator.userAgent,
+      safari: isSafariWebKit(),
+      vp: `${window.innerWidth}x${window.innerHeight}@${window.devicePixelRatio || 1}`,
+      vis: document.visibilityState,
+      apis: {
+        VE: typeof VideoEncoder !== 'undefined',
+        VF: typeof VideoFrame !== 'undefined',
+        AE: typeof AudioEncoder !== 'undefined',
+        AD: typeof AudioData !== 'undefined',
+        ADec: typeof AudioDecoder !== 'undefined',
+        MR: typeof MediaRecorder !== 'undefined',
+        OAC: typeof (window.OfflineAudioContext || window.webkitOfflineAudioContext) !== 'undefined',
+      },
+    });
+
     // iOS Safari 対策：await より前のクリック同期タイミング内で AudioContext をアンロックする
     const audioCtx = soundEngine.unlockSync();
+    exportLogger.log('audio', 'unlockSync done', {
+      state: audioCtx ? audioCtx.state : null,
+      sampleRate: audioCtx ? audioCtx.sampleRate : null,
+      mode: soundEngine.mode,
+      vol: soundEngine.volume,
+      hasSample: soundEngine.hasSample(),
+    });
 
     stopPlayback();
     resetToInitialState();
 
     const post = getActivePostVideo();
     const preferOffline = window.VideoExporter && window.VideoExporter.isSupported();
+    exportLogger.log('config', 'export params', {
+      size: `${state.width}x${state.height}`,
+      fps: state.fps,
+      fmt: state.exportFormat,
+      slices: state.sliceCount,
+      algo: state.algorithmId,
+      steps: state.steps.length,
+      stepsPerSec: +getEffectiveStepsPerSec().toFixed(2),
+      intro: state.introDelay,
+      sweep: +Math.max(0.25, getEffectiveSweepDuration()).toFixed(2),
+      outro: state.outroDelay,
+      hasPostVideo: Boolean(post),
+      postDur: post ? +post.playDuration.toFixed(2) : 0,
+      afterSwap: hasAfterSwap(),
+      preferOffline: Boolean(preferOffline),
+    });
+
     if (!preferOffline && post && post.video) {
+      exportLogger.log('ios', 'warmUpVideoForIOS');
       warmUpVideoForIOS(post.video, post.startTime);
     }
 
     state.recordingAborted = false;
     state.isRecording = true;
     state.mediaRecorder = null;
+    state.lastMrPhase = '';
+    state.lastMrLogAt = 0;
     state.recordingStartTime = performance.now();
     exportCard.classList.add('hidden');
 
     initExportSortProgress();
     setRecordingUI(true);
+    exportLogger.startHeartbeat();
 
     // WebCodecs（VideoEncoder + AudioEncoder）が使える環境では REC なしの高速オフライン書き出しを使用
     if (preferOffline) {
       try {
+        exportLogger.log('offline', 'calling VideoExporter.exportOfflineVideo');
         const result = await window.VideoExporter.exportOfflineVideo({
           width: state.width,
           height: state.height,
@@ -1116,18 +1279,30 @@
           slicePlayMode: soundEngine.slicePlayMode,
           audioContext: audioCtx,
           onProgress: (p) => updateExportSortProgress(p),
+          onLog: (area, msg, data) => exportLogger.log(area, msg, data),
           isAborted: () => state.recordingAborted,
         });
 
+        exportLogger.log('offline', 'exportOfflineVideo resolved', {
+          aborted: state.recordingAborted,
+          ext: result ? result.ext : null,
+          bytes: result && result.blob ? result.blob.size : 0,
+        });
         state.isRecording = false;
+        exportLogger.stopHeartbeat();
         setRecordingUI(false);
         if (!state.recordingAborted && result && result.blob) {
           showExportResult(result.blob, result.ext, result.durationSec);
         }
         return;
       } catch (err) {
+        exportLogger.log('offline', 'exportOfflineVideo threw', {
+          name: err ? err.name : null,
+          msg: err ? err.message : String(err),
+        });
         if (err && err.message === 'EXPORT_ABORTED') {
           state.isRecording = false;
+          exportLogger.stopHeartbeat();
           setRecordingUI(false);
           return;
         }
@@ -1136,17 +1311,24 @@
     }
 
     // フォールバック（iOS 17/18 Safari 等 AudioEncoder 非対応環境向け：軽量ビットレート・MP4優先）
+    exportLogger.log('mr', 'entering MediaRecorder fallback');
     if (typeof MediaRecorder === 'undefined') {
+      exportLogger.log('mr', 'MediaRecorder undefined -> abort');
       state.isRecording = false;
+      exportLogger.stopHeartbeat();
       setRecordingUI(false);
       alert('このブラウザは動画書き出しに対応していません。');
       return;
     }
 
     // AudioContext が完全に running に遷移してから MediaRecorder へ接続する（iOS Safari 無音・ノイズ対策）
-    await soundEngine.ensureRunning();
+    exportLogger.log('mr', 'ensureRunning start');
+    const runningCtx = await soundEngine.ensureRunning();
+    exportLogger.log('mr', 'ensureRunning done', { state: runningCtx ? runningCtx.state : null, sampleRate: runningCtx ? runningCtx.sampleRate : null });
     if (state.recordingAborted) {
+      exportLogger.log('mr', 'aborted after ensureRunning');
       state.isRecording = false;
+      exportLogger.stopHeartbeat();
       setRecordingUI(false);
       return;
     }
@@ -1157,13 +1339,17 @@
       state.recordingMime = chosen.mime;
       state.recordingExt = chosen.ext;
       state.recordedChunks = [];
+      exportLogger.log('mr', 'chooseMimeType', { chosen, safari });
 
       const audioStream = soundEngine.startRecordingStream();
       const videoStream = mainCanvas.captureStream(state.fps);
-      const combinedStream = new MediaStream([
-        ...videoStream.getVideoTracks(),
-        ...audioStream.getAudioTracks(),
-      ]);
+      const vTracks = videoStream.getVideoTracks();
+      const aTracks = audioStream.getAudioTracks();
+      exportLogger.log('mr', 'streams ready', {
+        vTracks: vTracks.map((t) => ({ state: t.readyState, enabled: t.enabled })),
+        aTracks: aTracks.map((t) => ({ state: t.readyState, enabled: t.enabled })),
+      });
+      const combinedStream = new MediaStream([...vTracks, ...aTracks]);
 
       const videoBitsPerSecond = window.VideoExporter
         ? window.VideoExporter.calcTargetVideoBitrate(state.width, state.height, state.fps)
@@ -1180,8 +1366,11 @@
       let recorder;
       try {
         recorder = new MediaRecorder(combinedStream, recOptions);
-      } catch (_) {
+        exportLogger.log('mr', 'MediaRecorder created with options', { recOptions, actualMime: recorder.mimeType });
+      } catch (e) {
+        exportLogger.log('mr', 'MediaRecorder options rejected, retrying default', { err: String(e) });
         recorder = new MediaRecorder(combinedStream);
+        exportLogger.log('mr', 'MediaRecorder created default', { actualMime: recorder.mimeType });
       }
 
       if (recorder.mimeType) {
@@ -1194,9 +1383,17 @@
       }
 
       let finalized = false;
-      const completeRecorder = () => {
+      let totalMrBytes = 0;
+      const completeRecorder = (reason = 'onstop') => {
         if (finalized) return;
         finalized = true;
+        exportLogger.log('mr', `completeRecorder (${reason})`, {
+          aborted: state.recordingAborted,
+          chunks: state.recordedChunks.length,
+          totalMrBytes,
+          mime: state.recordingMime,
+          ext: state.recordingExt,
+        });
         if (state.recorderStopTimer) {
           clearTimeout(state.recorderStopTimer);
           state.recorderStopTimer = null;
@@ -1204,6 +1401,7 @@
         soundEngine.stopRecordingStream();
         state.mediaRecorder = null;
         state.isRecording = false;
+        exportLogger.stopHeartbeat();
         setRecordingUI(false);
 
         if (state.recordingAborted || state.recordedChunks.length === 0) {
@@ -1217,15 +1415,19 @@
       };
 
       recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) {
+        const sz = e.data ? e.data.size : 0;
+        if (sz > 0) {
           state.recordedChunks.push(e.data);
+          totalMrBytes += sz;
         }
+        exportLogger.log('mr', 'ondataavailable', { size: sz, chunks: state.recordedChunks.length, totalMrBytes });
       };
 
-      recorder.onstop = completeRecorder;
+      recorder.onstop = () => completeRecorder('onstop');
       recorder.onerror = (err) => {
+        exportLogger.log('mr', 'recorder.onerror', { err: err && err.error ? String(err.error) : String(err) });
         console.warn('MediaRecorder error:', err);
-        completeRecorder();
+        completeRecorder('onerror');
       };
 
       state.mediaRecorder = recorder;
@@ -1233,42 +1435,60 @@
       render();
       // iOS Safari の video/mp4 は timeslice 分割でチャンク破損・ノイズ化することがあるため一括書き出し
       if (safari) {
+        exportLogger.log('mr', 'recorder.start() [single-shot]');
         recorder.start();
       } else {
+        exportLogger.log('mr', 'recorder.start(1000)');
         recorder.start(1000);
       }
+      exportLogger.log('mr', 'startPlayback()');
       startPlayback();
     } catch (recErr) {
+      exportLogger.log('mr', 'MediaRecorder fallback exception', { err: String(recErr) });
       console.warn('MediaRecorder fallback failed:', recErr);
       soundEngine.stopRecordingStream();
       state.mediaRecorder = null;
       state.isRecording = false;
+      exportLogger.stopHeartbeat();
       setRecordingUI(false);
     }
   }
 
   function finalizeRecording() {
+    exportLogger.log('mr', 'finalizeRecording', {
+      hasMR: Boolean(state.mediaRecorder),
+      mrState: state.mediaRecorder ? state.mediaRecorder.state : null,
+    });
     if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') {
       try {
         state.mediaRecorder.stop();
-      } catch (_) {
-        if (state.completeRecorder) state.completeRecorder();
+        exportLogger.log('mr', 'recorder.stop() called');
+      } catch (e) {
+        exportLogger.log('mr', 'recorder.stop() threw', { err: String(e) });
+        if (state.completeRecorder) state.completeRecorder('stop-throw');
         return;
       }
       // Safari 等で onstop が発火しないまま固まるケースの安全タイマー
       if (state.recorderStopTimer) clearTimeout(state.recorderStopTimer);
       state.recorderStopTimer = setTimeout(() => {
-        if (state.completeRecorder) state.completeRecorder();
+        exportLogger.log('mr', 'onstop 5000ms timeout -> forcing complete');
+        if (state.completeRecorder) state.completeRecorder('stop-timeout');
       }, 5000);
     } else if (state.completeRecorder) {
-      state.completeRecorder();
+      state.completeRecorder('already-inactive');
     } else {
       state.isRecording = false;
+      exportLogger.stopHeartbeat();
       setRecordingUI(false);
     }
   }
 
   function abortRecording() {
+    exportLogger.log('abort', 'abortRecording called', {
+      phase: state.phase,
+      hasMR: Boolean(state.mediaRecorder),
+      mrState: state.mediaRecorder ? state.mediaRecorder.state : null,
+    });
     state.recordingAborted = true;
     if (state.recorderStopTimer) {
       clearTimeout(state.recorderStopTimer);
@@ -1284,6 +1504,7 @@
     }
     state.completeRecorder = null;
     state.isRecording = false;
+    exportLogger.stopHeartbeat();
     pausePlayback();
     soundEngine.stopRecordingStream();
     setRecordingUI(false);
@@ -2088,6 +2309,64 @@
     btnCloseExport.addEventListener('click', () => {
       exportCard.classList.add('hidden');
       exportPreviewVideo.pause();
+    });
+
+    if (btnCopyExportLog) {
+      btnCopyExportLog.addEventListener('click', async () => {
+        const text = exportLogger.getText();
+        if (!text) return;
+        let copied = false;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          }
+        } catch (_) {
+          copied = false;
+        }
+        if (!copied) {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+            copied = true;
+          } catch (_) {
+            copied = false;
+          }
+        }
+        btnCopyExportLog.textContent = copied ? 'コピー済' : 'コピー不可';
+        setTimeout(() => {
+          btnCopyExportLog.textContent = 'コピー';
+        }, 1500);
+      });
+    }
+
+    if (btnCloseExportLog && exportLogCard) {
+      btnCloseExportLog.addEventListener('click', () => {
+        exportLogCard.classList.add('hidden');
+      });
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (state.isRecording) {
+        exportLogger.log('page', 'visibilitychange', { vis: document.visibilityState });
+      }
+    });
+    window.addEventListener('error', (e) => {
+      if (state.isRecording) {
+        exportLogger.log('window', 'error', { msg: e.message, file: e.filename, line: e.lineno });
+      }
+    });
+    window.addEventListener('unhandledrejection', (e) => {
+      if (state.isRecording) {
+        exportLogger.log('window', 'unhandledrejection', { reason: String(e.reason) });
+      }
     });
 
     // Canvas click (when empty) & global drop (image or audio)

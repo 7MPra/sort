@@ -772,11 +772,13 @@
     videoStartOffset,
     videoPlayStart,
     videoPlayDuration,
+    logFn = null,
   }) {
     const OfflineCtx = root.OfflineAudioContext || root.webkitOfflineAudioContext;
     if (!OfflineCtx || totalDuration <= 0) return null;
 
     const totalSamples = Math.max(1, Math.ceil((totalDuration + 0.05) * sampleRate));
+    if (logFn) logFn('audio-render', 'create OfflineAudioContext', { totalSamples, sampleRate });
     const ctx = new OfflineCtx(2, totalSamples, sampleRate);
 
     const compressor = ctx.createDynamicsCompressor();
@@ -908,7 +910,8 @@
       }
     }
 
-    return await ctx.startRendering();
+    if (logFn) logFn('audio-render', 'ctx.startRendering()');
+    return await withTimeout(ctx.startRendering(), 20000, 'AUDIO_RENDER_TIMEOUT');
   }
 
   function isSafariWebKit() {
@@ -967,24 +970,44 @@
    * VideoEncoder / AudioEncoder のキュー詰まり・ストールによる無限ハングを防ぐバックプレッシャ待機。
    * dequeue イベント＋タイマー監視で中止・エラー・ストール（無応答）を確実に検知する。
    */
-  async function waitForEncoderQueue(encoder, maxQueue, checkAbort, getError, stallTimeoutMs = 8000) {
+  async function waitForEncoderQueue(encoder, maxQueue, checkAbort, getError, stallTimeoutMs = 8000, logFn = null, label = 'enc') {
+    const startAt = performance.now();
     let lastSize = encoder.encodeQueueSize;
-    let lastProgressAt = performance.now();
+    let lastProgressAt = startAt;
+    let lastStallLogAt = startAt;
+    const initialSize = lastSize;
+
+    if (logFn) {
+      logFn('queue', `${label} wait enter`, { q: initialSize, max: maxQueue });
+    }
 
     while (encoder.encodeQueueSize > maxQueue) {
       if (checkAbort) checkAbort();
       const err = getError ? getError() : null;
-      if (err) throw err;
+      if (err) {
+        if (logFn) logFn('queue', `${label} encoder error while waiting`, { err: String(err) });
+        throw err;
+      }
       if (encoder.state !== 'configured') {
+        if (logFn) logFn('queue', `${label} encoder closed while waiting`, { state: encoder.state });
         throw new Error('ENCODER_CLOSED');
       }
 
+      const now = performance.now();
       const curSize = encoder.encodeQueueSize;
       if (curSize < lastSize) {
         lastSize = curSize;
-        lastProgressAt = performance.now();
-      } else if (performance.now() - lastProgressAt >= stallTimeoutMs) {
-        throw new Error('ENCODER_STALLED');
+        lastProgressAt = now;
+      } else {
+        const stalledMs = Math.round(now - lastProgressAt);
+        if (now - lastStallLogAt >= 2000) {
+          lastStallLogAt = now;
+          if (logFn) logFn('queue', `${label} still waiting`, { q: curSize, stalledMs, state: encoder.state });
+        }
+        if (stalledMs >= stallTimeoutMs) {
+          if (logFn) logFn('queue', `${label} STALLED`, { q: curSize, stalledMs });
+          throw new Error('ENCODER_STALLED');
+        }
       }
 
       await new Promise((resolve) => {
@@ -1011,6 +1034,11 @@
           }
         }
       });
+    }
+
+    const waitedMs = Math.round(performance.now() - startAt);
+    if (logFn && waitedMs >= 50) {
+      logFn('queue', `${label} wait exit`, { qBefore: initialSize, qAfter: encoder.encodeQueueSize, waitedMs });
     }
   }
 
@@ -1075,7 +1103,10 @@
    * 440Hz サイン波を実際に AudioEncoder -> AudioDecoder でループバック検証し、
    * Safari / iOS でホワイトノイズ化・爆音化・無音化しない入力フォーマット（f32 / s16 / f32-planar）を自動選定する。
    */
-  async function verifyAacEncoderFormat({ sampleRate, channels, bitrate, inputFormat }) {
+  async function verifyAacEncoderFormat({ sampleRate, channels, bitrate, inputFormat, logFn = null }) {
+    const log = (msg, data) => {
+      if (logFn) logFn('aac-probe', msg, data);
+    };
     const config = {
       codec: 'mp4a.40.2',
       sampleRate,
@@ -1084,13 +1115,16 @@
       aac: { format: 'aac' },
     };
 
+    log('check support', { sampleRate, bitrate, inputFormat });
     let support = null;
     try {
-      support = await AudioEncoder.isConfigSupported(config);
-    } catch (_) {
+      support = await withTimeout(AudioEncoder.isConfigSupported(config), 3000, 'PROBE_SUPPORT_TIMEOUT');
+    } catch (e) {
+      log('isConfigSupported error', { err: String(e) });
       support = null;
     }
     if (!support || !support.supported) {
+      log('not supported', { sampleRate, bitrate, inputFormat });
       return null;
     }
 
@@ -1141,6 +1175,7 @@
       },
       error: (err) => {
         encErr = err;
+        log('encoder error cb', { err: String(err) });
       },
     });
 
@@ -1161,8 +1196,11 @@
         encoder.encode(ad);
         ad.close();
       }
+      log('encoder.flush start', { inputFormat, q: encoder.encodeQueueSize });
       await withTimeout(encoder.flush(), 3000, 'PROBE_ENC_FLUSH_TIMEOUT');
-    } catch (_) {
+      log('encoder.flush done', { chunks: chunks.length, descLen: descBytes ? descBytes.byteLength : 0, outSampleRate, outChannels });
+    } catch (e) {
+      log('encode fail', { inputFormat, err: String(e) });
       try {
         if (encoder.state !== 'closed') encoder.close();
       } catch (_) {}
@@ -1172,10 +1210,14 @@
       if (encoder.state !== 'closed') encoder.close();
     } catch (_) {}
 
-    if (encErr || chunks.length < 3) return null;
+    if (encErr || chunks.length < 3) {
+      log('encode insufficient chunks', { chunks: chunks.length, err: encErr ? String(encErr) : null });
+      return null;
+    }
 
     // AudioDecoder が使えない環境ではエンコード成功をもって OK とする
     if (typeof AudioDecoder === 'undefined' || typeof EncodedAudioChunk === 'undefined') {
+      log('no AudioDecoder, accepting', { inputFormat });
       return { sampleRate: outSampleRate, channels: outChannels, bitrate, inputFormat };
     }
 
@@ -1188,11 +1230,13 @@
     };
 
     try {
-      const decSup = await AudioDecoder.isConfigSupported(decConfig);
+      const decSup = await withTimeout(AudioDecoder.isConfigSupported(decConfig), 3000, 'PROBE_DEC_SUPPORT_TIMEOUT');
       if (!decSup || !decSup.supported) {
+        log('AudioDecoder unsupported, accepting', { inputFormat });
         return { sampleRate: outSampleRate, channels: outChannels, bitrate, inputFormat };
       }
-    } catch (_) {
+    } catch (e) {
+      log('AudioDecoder.isConfigSupported err, accepting', { err: String(e) });
       return { sampleRate: outSampleRate, channels: outChannels, bitrate, inputFormat };
     }
 
@@ -1231,12 +1275,14 @@
           }
         } catch (err) {
           decErr = err;
+          log('decoder output copy err', { err: String(err) });
         } finally {
           audioData.close();
         }
       },
       error: (err) => {
         decErr = err;
+        log('decoder error cb', { err: String(err) });
       },
     });
 
@@ -1253,8 +1299,11 @@
           })
         );
       }
+      log('decoder.flush start', { chunks: chunks.length });
       await withTimeout(decoder.flush(), 3000, 'PROBE_DEC_FLUSH_TIMEOUT');
-    } catch (_) {
+      log('decoder.flush done', { decodedTotal });
+    } catch (e) {
+      log('decode fail', { inputFormat, err: String(e) });
       try {
         if (decoder.state !== 'closed') decoder.close();
       } catch (_) {}
@@ -1264,7 +1313,10 @@
       if (decoder.state !== 'closed') decoder.close();
     } catch (_) {}
 
-    if (decErr || decodedTotal < 1024) return null;
+    if (decErr || decodedTotal < 1024) {
+      log('decode too short', { decodedTotal, err: decErr ? String(decErr) : null });
+      return null;
+    }
 
     const flat = new Float32Array(decodedTotal);
     let pos = 0;
@@ -1299,18 +1351,30 @@
 
     // 440Hz サイン波 (amp=0.25) の期待値: rms≒0.177, peak≒0.25, zcr≒0.018〜0.020
     // ホワイトノイズ (zcr≒0.50) や爆音クリップ (peak>0.65 / rms>0.40) や無音 (rms<0.04) を確実に弾く
-    if (rms < 0.04 || rms > 0.40 || peak > 0.65 || zcr < 0.004 || zcr > 0.08) {
+    const pass = !(rms < 0.04 || rms > 0.40 || peak > 0.65 || zcr < 0.004 || zcr > 0.08);
+    log(pass ? 'PASS' : 'REJECT waveform', {
+      inputFormat,
+      rms: +rms.toFixed(4),
+      peak: +peak.toFixed(4),
+      zcr: +zcr.toFixed(5),
+    });
+    if (!pass) {
       return null;
     }
 
     return { sampleRate: outSampleRate, channels: outChannels, bitrate, inputFormat };
   }
 
-  async function encodeAudioBuffer(audioBuffer, codec, bitrate, onAbortCheck, inputFormat = 'f32-planar') {
+  async function encodeAudioBuffer(audioBuffer, codec, bitrate, onAbortCheck, inputFormat = 'f32-planar', logFn = null) {
+    const log = (msg, data) => {
+      if (logFn) logFn('audio-enc', msg, data);
+    };
     if (!audioBuffer || typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+      log('skipped (no buffer or API)');
       return { chunks: [], codecPrivate: null, supported: false };
     }
 
+    const t0 = performance.now();
     const sampleRate = audioBuffer.sampleRate;
     const channels = Math.min(2, audioBuffer.numberOfChannels);
     const isAac = codec === 'mp4a.40.2';
@@ -1324,13 +1388,17 @@
       config.aac = { format: 'aac' };
     }
 
+    log('start', { codec, sampleRate, channels, bitrate, inputFormat, length: audioBuffer.length });
+
     let support = null;
     try {
-      support = await AudioEncoder.isConfigSupported(config);
-    } catch (_) {
+      support = await withTimeout(AudioEncoder.isConfigSupported(config), 3000, 'AUDIO_SUPPORT_TIMEOUT');
+    } catch (e) {
+      log('isConfigSupported error', { err: String(e) });
       support = null;
     }
     if (!support || !support.supported) {
+      log('config not supported');
       return { chunks: [], codecPrivate: null, supported: false };
     }
 
@@ -1339,6 +1407,8 @@
     let outSampleRate = sampleRate;
     let outChannels = channels;
     let encoderError = null;
+    let loggedFirstOut = false;
+    let totalBytes = 0;
     const defaultChunkDurUs = isAac ? Math.round((1024 / sampleRate) * 1_000_000) : 20000;
 
     const encoder = new AudioEncoder({
@@ -1361,6 +1431,7 @@
           data = stripAdtsHeaderIfPresent(data);
         }
         if (!data || data.byteLength === 0) return;
+        totalBytes += data.byteLength;
         const ts =
           Number.isFinite(chunk.timestamp) && chunk.timestamp >= 0
             ? chunk.timestamp
@@ -1374,18 +1445,26 @@
           durationUs: dur,
           data,
         });
+        if (!loggedFirstOut) {
+          loggedFirstOut = true;
+          log('first chunk out', { bytes: data.byteLength, descLen: codecPrivate ? codecPrivate.byteLength : 0, outSampleRate, outChannels, ts, dur });
+        }
       },
       error: (err) => {
         encoderError = err;
+        log('encoder error cb', { err: String(err) });
       },
     });
 
     encoder.configure(config);
+    log('configured');
 
     const ch0 = audioBuffer.getChannelData(0);
     const ch1 = channels > 1 ? audioBuffer.getChannelData(1) : ch0;
     const totalFrames = audioBuffer.length;
     const frameBlock = isAac ? 1024 : 4800;
+    const totalBlocks = Math.ceil(totalFrames / frameBlock);
+    let nextMilestone = 0.25;
 
     const checkAbort = () => {
       if (onAbortCheck && onAbortCheck()) {
@@ -1394,6 +1473,7 @@
     };
 
     try {
+      let blockIdx = 0;
       for (let offset = 0; offset < totalFrames; offset += frameBlock) {
         checkAbort();
         if (encoderError) throw encoderError;
@@ -1414,13 +1494,22 @@
 
         encoder.encode(audioData);
         audioData.close();
+        blockIdx++;
 
         if (encoder.encodeQueueSize > 8) {
-          await waitForEncoderQueue(encoder, 8, checkAbort, () => encoderError, 8000);
+          await waitForEncoderQueue(encoder, 8, checkAbort, () => encoderError, 8000, logFn, 'audio');
+        }
+
+        const ratio = blockIdx / Math.max(1, totalBlocks);
+        if (ratio >= nextMilestone) {
+          log('progress', { block: `${blockIdx}/${totalBlocks}`, q: encoder.encodeQueueSize, chunksOut: chunks.length });
+          nextMilestone += 0.25;
         }
       }
 
+      log('flush start', { q: encoder.encodeQueueSize, chunksOut: chunks.length });
       await withTimeout(encoder.flush(), 15000, 'AUDIO_FLUSH_TIMEOUT');
+      log('flush done', { chunks: chunks.length, totalBytes, ms: Math.round(performance.now() - t0) });
       if (encoderError) throw encoderError;
     } finally {
       if (encoder.state !== 'closed') {
@@ -1458,18 +1547,25 @@
     return Math.round(base * fpsScale);
   }
 
-  async function selectEncoderPipeline(width, height, fps, preferredFormat) {
+  async function selectEncoderPipeline(width, height, fps, preferredFormat, logFn = null) {
+    const log = (msg, data) => {
+      if (logFn) logFn('pipeline', msg, data);
+    };
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
+      log('VideoEncoder/VideoFrame unavailable');
       return null;
     }
 
     const bitrate = calcTargetVideoBitrate(width, height, fps);
+    log('select start', { width, height, fps, preferredFormat, bitrate, safari: isSafariWebKit() });
 
     const probeAac = async () => {
       if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+        log('AudioEncoder/AudioData unavailable');
         return null;
       }
       if (cachedVerifiedAacConfig !== undefined) {
+        log('probeAac cache hit', cachedVerifiedAacConfig);
         return cachedVerifiedAacConfig;
       }
       const combos = [
@@ -1491,14 +1587,17 @@
             channels: 2,
             bitrate: c.bitrate,
             inputFormat,
+            logFn,
           });
           if (verified) {
             cachedVerifiedAacConfig = verified;
+            log('probeAac selected', verified);
             return verified;
           }
         }
       }
       cachedVerifiedAacConfig = null;
+      log('probeAac all failed');
       return null;
     };
 
@@ -1558,10 +1657,12 @@
             avc: { format: 'avc' },
           },
         ];
-        for (const cfg of variants) {
+        for (let vi = 0; vi < variants.length; vi++) {
+          const cfg = variants[vi];
           try {
-            const res = await VideoEncoder.isConfigSupported(cfg);
+            const res = await withTimeout(VideoEncoder.isConfigSupported(cfg), 3000, 'VIDEO_SUPPORT_TIMEOUT');
             if (res && res.supported) {
+              log('H.264 selected', { codec, variant: vi, latencyMode: cfg.latencyMode || 'default', bitrateMode: cfg.bitrateMode || 'default' });
               return {
                 container: 'mp4',
                 videoConfig: cfg,
@@ -1571,11 +1672,12 @@
                 audioInputFormat: aac.inputFormat,
               };
             }
-          } catch (_) {
-            // try next
+          } catch (e) {
+            log('H.264 check err', { codec, variant: vi, err: String(e) });
           }
         }
       }
+      log('tryMp4 failed: no H.264 supported');
       return null;
     };
 
@@ -1584,18 +1686,25 @@
       let opusSupported = false;
       if (typeof AudioEncoder !== 'undefined' && typeof AudioData !== 'undefined') {
         try {
-          const aRes = await AudioEncoder.isConfigSupported({
-            codec: 'opus',
-            sampleRate: 48000,
-            numberOfChannels: 2,
-            bitrate: 192000,
-          });
+          const aRes = await withTimeout(
+            AudioEncoder.isConfigSupported({
+              codec: 'opus',
+              sampleRate: 48000,
+              numberOfChannels: 2,
+              bitrate: 192000,
+            }),
+            3000,
+            'OPUS_SUPPORT_TIMEOUT'
+          );
           opusSupported = Boolean(aRes && aRes.supported);
         } catch (_) {
           opusSupported = false;
         }
       }
-      if (!opusSupported) return null;
+      if (!opusSupported) {
+        log('tryWebm skipped: opus unsupported');
+        return null;
+      }
 
       const vpCandidates = [
         { codec: 'vp09.00.31.08', webmId: 'V_VP9' },
@@ -1612,8 +1721,9 @@
           bitrateMode: 'variable',
         };
         try {
-          const res = await VideoEncoder.isConfigSupported(cfg);
+          const res = await withTimeout(VideoEncoder.isConfigSupported(cfg), 3000, 'VP_SUPPORT_TIMEOUT');
           if (res && res.supported) {
+            log('WebM selected', { codec: c.codec });
             return {
               container: 'webm',
               webmId: c.webmId,
@@ -1627,6 +1737,7 @@
           // try next
         }
       }
+      log('tryWebm failed');
       return null;
     };
 
@@ -1642,32 +1753,39 @@
       (MediaRecorder.isTypeSupported('video/mp4;codecs=avc1,mp4a.40.2') ||
         MediaRecorder.isTypeSupported('video/mp4'))
     ) {
+      log('prefer MediaRecorder MP4 fallback');
       return null;
     }
     return await tryWebm();
   }
 
-  function seekVideoElement(video, timeSec) {
+  function seekVideoElement(video, timeSec, logFn = null) {
     return new Promise((resolve) => {
       const target = Math.max(0, Math.min(Math.max(0, (video.duration || 0) - 0.005), timeSec));
       if (Math.abs(video.currentTime - target) < 0.002 && video.readyState >= 2) {
         resolve();
         return;
       }
+      const t0 = performance.now();
       let done = false;
-      const finish = () => {
+      const finish = (timedOut = false) => {
         if (done) return;
         done = true;
-        video.removeEventListener('seeked', finish);
+        video.removeEventListener('seeked', onSeeked);
         clearTimeout(timer);
+        const ms = Math.round(performance.now() - t0);
+        if (logFn && (timedOut || ms >= 100)) {
+          logFn('seek', timedOut ? 'seek timeout (400ms)' : 'slow seek', { target: +target.toFixed(3), cur: +video.currentTime.toFixed(3), readyState: video.readyState, ms });
+        }
         resolve();
       };
-      const timer = setTimeout(finish, 400);
-      video.addEventListener('seeked', finish, { once: true });
+      const onSeeked = () => finish(false);
+      const timer = setTimeout(() => finish(true), 400);
+      video.addEventListener('seeked', onSeeked, { once: true });
       try {
         video.currentTime = target;
       } catch (_) {
-        finish();
+        finish(false);
       }
     });
   }
@@ -1707,13 +1825,29 @@
       slicePlayMode,
       audioContext = null,
       onProgress,
+      onLog = null,
       isAborted,
     } = params;
 
-    const pipeline = await selectEncoderPipeline(width, height, fps, preferredFormat);
+    const log = (area, msg, data) => {
+      if (onLog) onLog(area, msg, data);
+    };
+
+    log('offline', 'begin', { width, height, fps, preferredFormat, sliceCount, steps: steps.length, soundMode });
+    const pipeline = await selectEncoderPipeline(width, height, fps, preferredFormat, log);
     if (!pipeline) {
+      log('offline', 'no pipeline -> WEBCODECS_UNSUPPORTED');
       throw new Error('WEBCODECS_UNSUPPORTED');
     }
+    log('offline', 'pipeline ready', {
+      container: pipeline.container,
+      vCodec: pipeline.videoConfig.codec,
+      vLatency: pipeline.videoConfig.latencyMode || 'default',
+      aCodec: pipeline.audioCodec,
+      aRate: pipeline.audioSampleRate,
+      aBitrate: pipeline.audioBitrate,
+      aFmt: pipeline.audioInputFormat || 'f32-planar',
+    });
 
     const report = (p) => {
       if (onProgress) onProgress(Math.max(0, Math.min(1, p)));
@@ -1725,6 +1859,7 @@
     report(0.01);
 
     // 1. 事前タイムライン＆ソート音声イベント計算
+    const tTimeline = performance.now();
     const dt = 1 / fps;
     const simArr = initialArray.slice();
     let stepIndex = 0;
@@ -1777,12 +1912,27 @@
     const totalFrames = Math.max(1, introFrames + sortFrames + sweepFrames + fadeFrames + videoFrames + outroFrames);
     const totalDuration = totalFrames * dt;
     const audioSampleRate = pipeline.audioSampleRate || 48000;
+    log('timeline', 'computed', {
+      introFrames,
+      sortFrames,
+      sweepFrames,
+      fadeFrames,
+      videoFrames,
+      outroFrames,
+      totalFrames,
+      totalSec: +totalDuration.toFixed(2),
+      audioEvents: sortAudioEvents.length,
+      ms: Math.round(performance.now() - tTimeline),
+    });
 
     // 2. 動画本編の音声デコード（iOS Safari 対策：既存 AudioContext または OfflineAudioContext でデコード）
     let videoAudioBuffer = null;
     if (hasVideo && sourceVideoFile) {
+      const tDec = performance.now();
+      log('video-audio', 'decode start', { fileSize: sourceVideoFile.size, type: sourceVideoFile.type });
       try {
         const ab = await sourceVideoFile.arrayBuffer();
+        log('video-audio', 'arrayBuffer ready', { bytes: ab.byteLength, ms: Math.round(performance.now() - tDec) });
         const decodeTarget =
           audioContext ||
           new (root.OfflineAudioContext || root.webkitOfflineAudioContext)(2, 1, audioSampleRate);
@@ -1791,7 +1941,14 @@
           10000,
           'AUDIO_DECODE_TIMEOUT'
         );
-      } catch (_) {
+        log('video-audio', 'decode done', {
+          dur: +videoAudioBuffer.duration.toFixed(2),
+          rate: videoAudioBuffer.sampleRate,
+          ch: videoAudioBuffer.numberOfChannels,
+          ms: Math.round(performance.now() - tDec),
+        });
+      } catch (e) {
+        log('video-audio', 'decode skipped/failed', { err: String(e) });
         videoAudioBuffer = null;
       }
     }
@@ -1802,6 +1959,8 @@
     const sweepStartTime = (introFrames + sortFrames) * dt;
     const videoPlayStart = (introFrames + sortFrames + sweepFrames + fadeFrames) * dt;
 
+    const tAudioRender = performance.now();
+    log('audio-render', 'start', { totalSec: +totalDuration.toFixed(2), sampleRate: audioSampleRate, soundMode, events: sortAudioEvents.length });
     const renderedAudio = await renderOfflineAudioBuffer({
       totalDuration,
       sampleRate: audioSampleRate,
@@ -1820,6 +1979,13 @@
       videoStartOffset: videoStartTime,
       videoPlayStart,
       videoPlayDuration: videoFrames * dt,
+      logFn: log,
+    });
+    log('audio-render', 'done', {
+      length: renderedAudio ? renderedAudio.length : 0,
+      rate: renderedAudio ? renderedAudio.sampleRate : 0,
+      ch: renderedAudio ? renderedAudio.numberOfChannels : 0,
+      ms: Math.round(performance.now() - tAudioRender),
     });
     checkAbort();
     report(0.12);
@@ -1829,10 +1995,12 @@
       pipeline.audioCodec,
       pipeline.audioBitrate,
       isAborted,
-      pipeline.audioInputFormat || 'f32-planar'
+      pipeline.audioInputFormat || 'f32-planar',
+      log
     );
     const expectAudio = (soundMode !== 'none' || Boolean(videoAudioBuffer)) && volume > 0.001;
     if (expectAudio && (!encodedAudio.supported || encodedAudio.chunks.length === 0)) {
+      log('audio-enc', 'empty audio error', { expectAudio, supported: encodedAudio.supported, chunks: encodedAudio.chunks.length });
       throw new Error('AUDIO_ENCODE_EMPTY');
     }
     checkAbort();
@@ -1841,6 +2009,8 @@
     // 4. 動画素材フレーム抽出用の一時 <video>（タイムアウト付きでロード待ちハングを防ぐ）
     let seekVideo = null;
     if (hasVideo) {
+      const tSeekLoad = performance.now();
+      log('seek-video', 'load start');
       seekVideo = document.createElement('video');
       seekVideo.muted = true;
       seekVideo.playsInline = true;
@@ -1850,27 +2020,38 @@
       seekVideo.src = sourceVideoUrl;
       await new Promise((resolve) => {
         if (seekVideo.readyState >= 2) {
+          log('seek-video', 'already ready', { readyState: seekVideo.readyState });
           resolve();
           return;
         }
         let settled = false;
-        const done = () => {
+        const done = (reason) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          seekVideo.removeEventListener('loadeddata', done);
-          seekVideo.removeEventListener('canplay', done);
-          seekVideo.removeEventListener('error', done);
+          seekVideo.removeEventListener('loadeddata', onLoaded);
+          seekVideo.removeEventListener('canplay', onCanPlay);
+          seekVideo.removeEventListener('error', onErr);
+          log('seek-video', 'load settled', {
+            reason,
+            readyState: seekVideo.readyState,
+            dur: +(seekVideo.duration || 0).toFixed(2),
+            size: `${seekVideo.videoWidth}x${seekVideo.videoHeight}`,
+            ms: Math.round(performance.now() - tSeekLoad),
+          });
           resolve();
         };
-        const timer = setTimeout(done, 4000);
-        seekVideo.addEventListener('loadeddata', done, { once: true });
-        seekVideo.addEventListener('canplay', done, { once: true });
-        seekVideo.addEventListener('error', done, { once: true });
+        const onLoaded = () => done('loadeddata');
+        const onCanPlay = () => done('canplay');
+        const onErr = () => done('error');
+        const timer = setTimeout(() => done('timeout-4000ms'), 4000);
+        seekVideo.addEventListener('loadeddata', onLoaded, { once: true });
+        seekVideo.addEventListener('canplay', onCanPlay, { once: true });
+        seekVideo.addEventListener('error', onErr, { once: true });
         try {
           seekVideo.load();
-        } catch (_) {
-          done();
+        } catch (e) {
+          done('load-throw:' + String(e));
         }
       });
     }
@@ -1884,13 +2065,26 @@
     const alpha = highlightOpacity;
     const keyframeInterval = Math.max(1, fps * 2);
 
-    const runVideoEncodePass = async (videoConfig) => {
+    const runVideoEncodePass = async (videoConfig, passLabel = 'primary') => {
+      const tPass = performance.now();
       const chunks = [];
       let decoderDesc = null;
       let encErr = null;
+      let lastOutputAt = tPass;
+      let loggedFirstChunk = false;
+      let totalVBytes = 0;
+
+      log('video-enc', `pass[${passLabel}] start`, {
+        codec: videoConfig.codec,
+        hw: videoConfig.hardwareAcceleration || 'default',
+        latency: videoConfig.latencyMode || 'default',
+        bitrateMode: videoConfig.bitrateMode || 'default',
+        totalFrames,
+      });
 
       const videoEncoder = new VideoEncoder({
         output: (chunk, meta) => {
+          lastOutputAt = performance.now();
           if (!decoderDesc && meta && meta.decoderConfig && meta.decoderConfig.description) {
             const desc = meta.decoderConfig.description;
             decoderDesc =
@@ -1900,18 +2094,31 @@
           }
           const data = new Uint8Array(chunk.byteLength);
           chunk.copyTo(data);
+          totalVBytes += data.byteLength;
           chunks.push({
             timestampUs: Number.isFinite(chunk.timestamp) ? chunk.timestamp : chunks.length * frameDurationUs,
             durationUs: Number.isFinite(chunk.duration) && chunk.duration > 0 ? chunk.duration : frameDurationUs,
             isKeyframe: chunk.type === 'key',
             data,
           });
+          if (!loggedFirstChunk) {
+            loggedFirstChunk = true;
+            log('video-enc', `pass[${passLabel}] first chunk out`, {
+              type: chunk.type,
+              bytes: data.byteLength,
+              descLen: decoderDesc ? decoderDesc.byteLength : 0,
+              ts: chunk.timestamp,
+              dur: chunk.duration,
+            });
+          }
         },
         error: (err) => {
           encErr = err;
+          log('video-enc', `pass[${passLabel}] error cb`, { err: String(err) });
         },
       });
       videoEncoder.configure(videoConfig);
+      log('video-enc', `pass[${passLabel}] configured`);
 
       const arr = initialArray.slice();
       let curStepIdx = 0;
@@ -1994,17 +2201,23 @@
 
       try {
         let lastYield = performance.now();
+        let lastLogAt = lastYield;
+        let lastPhaseName = '';
 
         for (let f = 0; f < totalFrames; f++) {
           checkAbort();
           if (encErr) throw encErr;
           if (videoEncoder.state !== 'configured') {
+            log('video-enc', `pass[${passLabel}] state not configured`, { f, state: videoEncoder.state });
             throw new Error('VIDEO_ENCODER_CLOSED');
           }
 
+          let curPhaseName = 'outro';
           if (f < introFrames) {
+            curPhaseName = 'intro';
             drawSlices([], [], 'intro', 0, 0);
           } else if (f < introFrames + sortFrames) {
+            curPhaseName = 'sorting';
             curStepAcc += dt * stepsPerSec;
             const count = Math.floor(curStepAcc);
             curStepAcc -= count;
@@ -2026,22 +2239,32 @@
             }
             drawSlices(lastCompare, lastWrite, 'sorting', 0, 0);
           } else if (f < introFrames + sortFrames + sweepFrames) {
+            curPhaseName = 'sweep';
             const sf = f - (introFrames + sortFrames);
             const sweepIndex = Math.min(sliceCount, Math.floor(((sf + 1) / sweepFrames) * sliceCount));
             drawSlices([], [], 'sweep', sweepIndex, 0);
           } else if (f < introFrames + sortFrames + sweepFrames + fadeFrames) {
+            curPhaseName = 'fadeout';
             const ff = f - (introFrames + sortFrames + sweepFrames);
             const fadeProgress = Math.min(1, (ff + 1) / fadeFrames);
             drawSlices([], [], 'fadeout', sliceCount, fadeProgress);
           } else if (hasVideo && f < introFrames + sortFrames + sweepFrames + fadeFrames + videoFrames) {
+            curPhaseName = 'video';
             const vf = f - (introFrames + sortFrames + sweepFrames + fadeFrames);
             const targetTime = videoStartTime + vf * dt;
-            await seekVideoElement(seekVideo, targetTime);
+            await seekVideoElement(seekVideo, targetTime, log);
             drawSourceToContext(ctx, seekVideo, seekVideo.videoWidth, seekVideo.videoHeight, width, height, imageFit);
           } else if (hasVideo && seekVideo) {
+            curPhaseName = 'outro-video';
             drawSourceToContext(ctx, seekVideo, seekVideo.videoWidth, seekVideo.videoHeight, width, height, imageFit);
           } else {
+            curPhaseName = 'outro';
             drawSlices([], [], 'outro', sliceCount, 1);
+          }
+
+          if (curPhaseName !== lastPhaseName) {
+            lastPhaseName = curPhaseName;
+            log('video-enc', `phase -> ${curPhaseName}`, { f: `${f}/${totalFrames}`, q: videoEncoder.encodeQueueSize, chunksOut: chunks.length });
           }
 
           const timestampUs = Math.round((f * 1_000_000) / fps);
@@ -2054,27 +2277,45 @@
 
           // VideoToolbox / GPU サーフェス枯渇を防ぐため同時キュー上限を 3 に抑制し、ストール監視付きで待機
           if (videoEncoder.encodeQueueSize > 3) {
-            await waitForEncoderQueue(videoEncoder, 3, checkAbort, () => encErr, 8000);
+            await waitForEncoderQueue(videoEncoder, 3, checkAbort, () => encErr, 8000, log, `video@${f}`);
           }
 
           const now = performance.now();
+          if (now - lastLogAt >= 600 || f === 0 || f === totalFrames - 1) {
+            lastLogAt = now;
+            log('video-enc', `frame ${f + 1}/${totalFrames}`, {
+              phase: curPhaseName,
+              q: videoEncoder.encodeQueueSize,
+              chunksOut: chunks.length,
+              lastOutAgoMs: Math.round(now - lastOutputAt),
+            });
+          }
+
           if (now - lastYield >= 24) {
             lastYield = now;
             report(0.18 + ((f + 1) / totalFrames) * 0.78);
+            const tY = performance.now();
             await yieldToUI();
+            const yMs = Math.round(performance.now() - tY);
+            if (yMs >= 120) {
+              log('yield', 'slow yieldToUI', { yMs, f, vis: typeof document !== 'undefined' ? document.visibilityState : '' });
+            }
           }
         }
 
+        log('video-enc', `pass[${passLabel}] flush start`, { q: videoEncoder.encodeQueueSize, chunksOut: chunks.length });
         try {
           await withTimeout(videoEncoder.flush(), 15000, 'VIDEO_FLUSH_TIMEOUT');
+          log('video-enc', `pass[${passLabel}] flush done`, { chunks: chunks.length, totalVBytes, ms: Math.round(performance.now() - tPass) });
         } catch (flushErr) {
+          log('video-enc', `pass[${passLabel}] flush err`, { err: String(flushErr), chunks: chunks.length, totalFrames });
           // ほぼ全フレーム出力済みならハング扱いせずそのまま完了させる
           if (
             flushErr &&
             flushErr.message === 'VIDEO_FLUSH_TIMEOUT' &&
             chunks.length >= Math.max(1, totalFrames - 4)
           ) {
-            // proceed with emitted chunks
+            log('video-enc', 'proceeding with emitted chunks despite flush timeout', { chunks: chunks.length });
           } else {
             throw flushErr;
           }
@@ -2097,10 +2338,11 @@
     let videoDecoderDesc = null;
     try {
       try {
-        const pass = await runVideoEncodePass(pipeline.videoConfig);
+        const pass = await runVideoEncodePass(pipeline.videoConfig, 'primary');
         videoChunks = pass.videoChunks;
         videoDecoderDesc = pass.videoDecoderDesc;
       } catch (firstErr) {
+        log('video-enc', 'primary pass failed', { err: String(firstErr) });
         if (firstErr && firstErr.message === 'EXPORT_ABORTED') throw firstErr;
         const isStall =
           firstErr &&
@@ -2135,14 +2377,20 @@
           },
         ];
         let recovered = null;
-        for (const rcfg of retryConfigs) {
+        for (let ri = 0; ri < retryConfigs.length; ri++) {
+          const rcfg = retryConfigs[ri];
           try {
-            const sup = await VideoEncoder.isConfigSupported(rcfg);
-            if (!sup || !sup.supported) continue;
+            log('video-enc', `retry[${ri}] check support`, { codec: rcfg.codec });
+            const sup = await withTimeout(VideoEncoder.isConfigSupported(rcfg), 3000, 'RETRY_SUPPORT_TIMEOUT');
+            if (!sup || !sup.supported) {
+              log('video-enc', `retry[${ri}] unsupported`, { codec: rcfg.codec });
+              continue;
+            }
             report(0.18);
-            recovered = await runVideoEncodePass(rcfg);
+            recovered = await runVideoEncodePass(rcfg, `retry-${ri}`);
             break;
           } catch (retryErr) {
+            log('video-enc', `retry[${ri}] failed`, { err: String(retryErr) });
             if (retryErr && retryErr.message === 'EXPORT_ABORTED') throw retryErr;
           }
         }
@@ -2166,8 +2414,11 @@
     report(0.98);
 
     if (pipeline.container === 'mp4') {
+      const tMux = performance.now();
+      log('mux', 'mp4 start', { vChunks: videoChunks.length, aChunks: encodedAudio.chunks.length, avcCLen: videoDecoderDesc ? videoDecoderDesc.byteLength : 0 });
       const normalized = convertAnnexBChunksToAvcc(videoChunks, videoDecoderDesc);
       if (!normalized.avcC || normalized.avcC.byteLength === 0) {
+        log('mux', 'MP4_MISSING_AVCC');
         throw new Error('MP4_MISSING_AVCC');
       }
       const mp4Bytes = muxMP4({
@@ -2183,6 +2434,7 @@
         audioBitrate: pipeline.audioBitrate,
         durationMs: Math.round(totalDuration * 1000),
       });
+      log('mux', 'mp4 done', { bytes: mp4Bytes.byteLength, ms: Math.round(performance.now() - tMux) });
       report(1);
       return {
         blob: new Blob([mp4Bytes], { type: 'video/mp4' }),
@@ -2191,6 +2443,8 @@
       };
     }
 
+    const tMux = performance.now();
+    log('mux', 'webm start', { vChunks: videoChunks.length, aChunks: encodedAudio.chunks.length });
     const webmBytes = muxWebM({
       width,
       height,
@@ -2203,6 +2457,7 @@
       audioCodecPrivate: encodedAudio.codecPrivate,
       durationMs: Math.round(totalDuration * 1000),
     });
+    log('mux', 'webm done', { bytes: webmBytes.byteLength, ms: Math.round(performance.now() - tMux) });
 
     report(1);
     return {
