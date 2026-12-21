@@ -38,10 +38,6 @@
   const btnDownloadVideo = document.getElementById('btnDownloadVideo');
   const btnCloseExport = document.getElementById('btnCloseExport');
   const exportPreviewVideo = document.getElementById('exportPreviewVideo');
-  const exportLogCard = document.getElementById('exportLogCard');
-  const exportLogOutput = document.getElementById('exportLogOutput');
-  const btnCopyExportLog = document.getElementById('btnCopyExportLog');
-  const btnCloseExportLog = document.getElementById('btnCloseExportLog');
 
   // Image / Video controls
   const imageDropzone = document.getElementById('imageDropzone');
@@ -985,13 +981,23 @@
   // Video Export (RECなし・WebCodecsオフライン書き出し + フォールバック)
   // =========================================================================
   // =========================================================================
-  // Export Diagnostic Logger (画面出力 + Console + ハートビート監視)
+  // Export Diagnostic Logger (CF Workers KV 自動送信 + Console + ハートビート監視)
   // =========================================================================
   const exportLogger = (() => {
+    let sessionId = '';
+    let startedAt = '';
+    let status = 'idle';
+    let configSnapshot = null;
     let lines = [];
     let startAt = 0;
     let lastLogAt = 0;
+    let lastUploadAt = 0;
+    let dirty = false;
     let heartbeatTimer = null;
+    let uploadTimer = null;
+
+    const makeSessionId = () =>
+      `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 
     const safeSerialize = (data) => {
       if (data === undefined || data === null) return '';
@@ -1008,10 +1014,62 @@
       }
     };
 
-    const flushDom = () => {
-      if (!exportLogOutput) return;
-      exportLogOutput.textContent = lines.join('\n');
-      exportLogOutput.scrollTop = exportLogOutput.scrollHeight;
+    const buildPayload = () => {
+      try {
+        return JSON.stringify({
+          sessionId,
+          startedAt,
+          status,
+          safari: isSafariWebKit(),
+          ua: navigator.userAgent || '',
+          config: configSnapshot,
+          lines: lines.slice(-360),
+        });
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const upload = (useBeacon = false) => {
+      if (!sessionId || lines.length === 0) return;
+      if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+      const payload = buildPayload();
+      if (!payload) return;
+      dirty = false;
+      lastUploadAt = performance.now();
+
+      if (useBeacon && navigator.sendBeacon) {
+        try {
+          const ok = navigator.sendBeacon(
+            '/api/export-log',
+            new Blob([payload], { type: 'application/json' })
+          );
+          if (ok) return;
+        } catch (_) {
+          // fallback to fetch
+        }
+      }
+
+      try {
+        fetch('/api/export-log', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: payload,
+          keepalive: true,
+        }).catch(() => {});
+      } catch (_) {
+        // ignore
+      }
+    };
+
+    const scheduleUpload = () => {
+      if (uploadTimer) return;
+      const elapsed = performance.now() - lastUploadAt;
+      const delay = elapsed >= 2500 ? 150 : Math.max(250, 2500 - elapsed);
+      uploadTimer = setTimeout(() => {
+        uploadTimer = null;
+        if (dirty) upload(false);
+      }, delay);
     };
 
     const log = (area, msg, data) => {
@@ -1022,16 +1080,39 @@
       const extra = data !== undefined ? ` ${safeSerialize(data)}` : '';
       const line = `[+${rel}s] [${area}] ${msg}${extra}`;
       lines.push(line);
-      if (lines.length > 800) {
-        lines = [...lines.slice(0, 80), '... (truncated) ...', ...lines.slice(-700)];
+      if (lines.length > 400) {
+        lines = [...lines.slice(0, 50), '... (truncated) ...', ...lines.slice(-340)];
       }
+      dirty = true;
       window.__SORT_EXPORT_LOGS__ = lines;
       try {
         console.log('[SORT-EXPORT]', line);
       } catch (_) {
         // ignore
       }
-      flushDom();
+      if (sessionId) {
+        scheduleUpload();
+      }
+    };
+
+    const setConfig = (cfg) => {
+      configSnapshot = cfg;
+      dirty = true;
+      upload(false);
+    };
+
+    const setStatus = (nextStatus, flushNow = false, useBeacon = false) => {
+      status = nextStatus;
+      dirty = true;
+      if (flushNow) {
+        if (uploadTimer) {
+          clearTimeout(uploadTimer);
+          uploadTimer = null;
+        }
+        upload(useBeacon);
+      } else {
+        scheduleUpload();
+      }
     };
 
     const stopHeartbeat = () => {
@@ -1050,6 +1131,7 @@
         }
         const idleMs = Math.round(performance.now() - lastLogAt);
         if (idleMs >= 2000) {
+          status = 'stalled';
           log('heartbeat', `no log for ${idleMs}ms`, {
             phase: state.phase,
             isPlaying: state.isPlaying,
@@ -1059,23 +1141,38 @@
             pct: progressFill ? progressFill.style.width : '',
             vis: document.visibilityState,
           });
+          upload(false);
         }
       }, 2000);
     };
 
     const reset = () => {
       stopHeartbeat();
+      if (uploadTimer) {
+        clearTimeout(uploadTimer);
+        uploadTimer = null;
+      }
+      sessionId = makeSessionId();
+      startedAt = new Date().toISOString();
+      status = 'started';
+      configSnapshot = null;
       lines = [];
       startAt = performance.now();
       lastLogAt = startAt;
+      lastUploadAt = 0;
+      dirty = false;
       window.__SORT_EXPORT_LOGS__ = lines;
-      if (exportLogCard) exportLogCard.classList.remove('hidden');
-      flushDom();
+    };
+
+    const flushBeacon = () => {
+      if (sessionId && (dirty || state.isRecording)) {
+        upload(true);
+      }
     };
 
     const getText = () => lines.join('\n');
 
-    return { reset, log, startHeartbeat, stopHeartbeat, getText };
+    return { reset, log, setConfig, setStatus, startHeartbeat, stopHeartbeat, flushBeacon, getText };
   })();
 
   function showExportResult(blob, ext, durationSec) {
@@ -1210,7 +1307,7 @@
 
     const post = getActivePostVideo();
     const preferOffline = window.VideoExporter && window.VideoExporter.isSupported();
-    exportLogger.log('config', 'export params', {
+    const exportCfg = {
       size: `${state.width}x${state.height}`,
       fps: state.fps,
       fmt: state.exportFormat,
@@ -1221,11 +1318,15 @@
       intro: state.introDelay,
       sweep: +Math.max(0.25, getEffectiveSweepDuration()).toFixed(2),
       outro: state.outroDelay,
+      soundMode: soundEngine.mode,
+      hasSample: soundEngine.hasSample(),
       hasPostVideo: Boolean(post),
       postDur: post ? +post.playDuration.toFixed(2) : 0,
       afterSwap: hasAfterSwap(),
       preferOffline: Boolean(preferOffline),
-    });
+    };
+    exportLogger.log('config', 'export params', exportCfg);
+    exportLogger.setConfig(exportCfg);
 
     if (!preferOffline && post && post.video) {
       exportLogger.log('ios', 'warmUpVideoForIOS');
@@ -1293,6 +1394,9 @@
         setRecordingUI(false);
         if (!state.recordingAborted && result && result.blob) {
           showExportResult(result.blob, result.ext, result.durationSec);
+          exportLogger.setStatus('completed', true);
+        } else {
+          exportLogger.setStatus('aborted', true);
         }
         return;
       } catch (err) {
@@ -1303,9 +1407,11 @@
         if (err && err.message === 'EXPORT_ABORTED') {
           state.isRecording = false;
           exportLogger.stopHeartbeat();
+          exportLogger.setStatus('aborted', true);
           setRecordingUI(false);
           return;
         }
+        exportLogger.setStatus('offline-fallback', true);
         console.warn('Offline WebCodecs export failed, falling back:', err);
       }
     }
@@ -1405,6 +1511,7 @@
         setRecordingUI(false);
 
         if (state.recordingAborted || state.recordedChunks.length === 0) {
+          exportLogger.setStatus(state.recordingAborted ? 'aborted' : 'mr-empty', true);
           return;
         }
 
@@ -1412,6 +1519,7 @@
         const blob = new Blob(state.recordedChunks, { type: blobType });
         const durSec = (performance.now() - state.recordingStartTime) / 1000;
         showExportResult(blob, state.recordingExt, durSec);
+        exportLogger.setStatus('completed', true);
       };
 
       recorder.ondataavailable = (e) => {
@@ -1450,6 +1558,7 @@
       state.mediaRecorder = null;
       state.isRecording = false;
       exportLogger.stopHeartbeat();
+      exportLogger.setStatus('error', true);
       setRecordingUI(false);
     }
   }
@@ -1505,6 +1614,7 @@
     state.completeRecorder = null;
     state.isRecording = false;
     exportLogger.stopHeartbeat();
+    exportLogger.setStatus('aborted', true);
     pausePlayback();
     soundEngine.stopRecordingStream();
     setRecordingUI(false);
@@ -2311,61 +2421,30 @@
       exportPreviewVideo.pause();
     });
 
-    if (btnCopyExportLog) {
-      btnCopyExportLog.addEventListener('click', async () => {
-        const text = exportLogger.getText();
-        if (!text) return;
-        let copied = false;
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(text);
-            copied = true;
-          }
-        } catch (_) {
-          copied = false;
-        }
-        if (!copied) {
-          try {
-            const ta = document.createElement('textarea');
-            ta.value = text;
-            ta.setAttribute('readonly', '');
-            ta.style.position = 'fixed';
-            ta.style.opacity = '0';
-            document.body.appendChild(ta);
-            ta.select();
-            document.execCommand('copy');
-            document.body.removeChild(ta);
-            copied = true;
-          } catch (_) {
-            copied = false;
-          }
-        }
-        btnCopyExportLog.textContent = copied ? 'コピー済' : 'コピー不可';
-        setTimeout(() => {
-          btnCopyExportLog.textContent = 'コピー';
-        }, 1500);
-      });
-    }
-
-    if (btnCloseExportLog && exportLogCard) {
-      btnCloseExportLog.addEventListener('click', () => {
-        exportLogCard.classList.add('hidden');
-      });
-    }
-
     document.addEventListener('visibilitychange', () => {
       if (state.isRecording) {
         exportLogger.log('page', 'visibilitychange', { vis: document.visibilityState });
+        if (document.visibilityState === 'hidden') {
+          exportLogger.flushBeacon();
+        }
+      }
+    });
+    window.addEventListener('pagehide', () => {
+      if (state.isRecording) {
+        exportLogger.log('page', 'pagehide');
+        exportLogger.setStatus('pagehide', true, true);
       }
     });
     window.addEventListener('error', (e) => {
       if (state.isRecording) {
         exportLogger.log('window', 'error', { msg: e.message, file: e.filename, line: e.lineno });
+        exportLogger.setStatus('error', true);
       }
     });
     window.addEventListener('unhandledrejection', (e) => {
       if (state.isRecording) {
         exportLogger.log('window', 'unhandledrejection', { reason: String(e.reason) });
+        exportLogger.setStatus('error', true);
       }
     });
 

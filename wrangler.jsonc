@@ -1,9 +1,21 @@
 {
   "name": "sort-7m-plus",
+  "main": "worker.js",
   "compatibility_date": "2026-12-01",
-  "assets": {
-    "directory": "."
+  "observability": {
+    "enabled": true
   },
+  "assets": {
+    "directory": ".",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "EXPORT_LOGS",
+      "id": "a6b25e14be2048bc856f43da2f5b641c"
+    }
+  ],
   "routes": [
     {
       "pattern": "sort.7m.plus",
