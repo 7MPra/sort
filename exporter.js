@@ -977,9 +977,7 @@
     let lastStallLogAt = startAt;
     const initialSize = lastSize;
 
-    if (logFn) {
-      logFn('queue', `${label} wait enter`, { q: initialSize, max: maxQueue });
-    }
+    // "wait enter" is not logged: it fires every frame and flushed the 360-line log window in ~5s
 
     while (encoder.encodeQueueSize > maxQueue) {
       if (checkAbort) checkAbort();

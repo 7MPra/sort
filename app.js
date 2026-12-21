@@ -995,6 +995,9 @@
     let dirty = false;
     let heartbeatTimer = null;
     let uploadTimer = null;
+    let uploadSeq = 0;
+    let uploadFails = 0;
+    let lastUploadErr = '';
 
     const makeSessionId = () =>
       `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
@@ -1023,16 +1026,20 @@
           safari: isSafariWebKit(),
           ua: navigator.userAgent || '',
           config: configSnapshot,
-          lines: lines.slice(-360),
+          seq: uploadSeq,
+          uploadFails,
+          lastUploadErr,
+          lines: lines.length > 360 ? [...lines.slice(0, 40), ...lines.slice(-320)] : lines,
         });
       } catch (_) {
         return null;
       }
     };
 
-    const upload = (useBeacon = false) => {
+    const upload = (useBeacon = false, final = false) => {
       if (!sessionId || lines.length === 0) return;
       if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+      uploadSeq += 1;
       const payload = buildPayload();
       if (!payload) return;
       dirty = false;
@@ -1055,8 +1062,20 @@
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: payload,
-          keepalive: true,
-        }).catch(() => {});
+          // keepalive only on final flush: Chromium rejects keepalive once in-flight bodies exceed 64KB total
+          keepalive: final && payload.length < 60000,
+        })
+          .then((res) => {
+            if (!res.ok) {
+              uploadFails += 1;
+              lastUploadErr = `http ${res.status}`;
+            }
+          })
+          .catch((e) => {
+            uploadFails += 1;
+            lastUploadErr = String(e && e.message ? e.message : e).slice(0, 80);
+            dirty = true;
+          });
       } catch (_) {
         // ignore
       }
@@ -1109,7 +1128,7 @@
           clearTimeout(uploadTimer);
           uploadTimer = null;
         }
-        upload(useBeacon);
+        upload(useBeacon, true);
       } else {
         scheduleUpload();
       }
@@ -1160,13 +1179,16 @@
       startAt = performance.now();
       lastLogAt = startAt;
       lastUploadAt = 0;
+      uploadSeq = 0;
+      uploadFails = 0;
+      lastUploadErr = '';
       dirty = false;
       window.__SORT_EXPORT_LOGS__ = lines;
     };
 
     const flushBeacon = () => {
       if (sessionId && (dirty || state.isRecording)) {
-        upload(true);
+        upload(true, true);
       }
     };
 

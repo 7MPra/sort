@@ -40,6 +40,9 @@ export default {
           country: cf.country || null,
           config: body.config || null,
           lineCount: lines.length,
+          seq: Number(body.seq) || 0,
+          uploadFails: Number(body.uploadFails) || 0,
+          lastUploadErr: typeof body.lastUploadErr === 'string' ? body.lastUploadErr.slice(0, 80) : '',
           lines,
         };
 
@@ -67,6 +70,9 @@ export default {
               updatedAt: nowIso,
               lineCount: lines.length,
               lastLine: lastLine.slice(0, 180),
+              seq: Number(body.seq) || 0,
+              uploadFails: Number(body.uploadFails) || 0,
+              lastUploadErr: typeof body.lastUploadErr === 'string' ? body.lastUploadErr.slice(0, 80) : '',
               ua: record.ua.slice(0, 120),
             },
           });
