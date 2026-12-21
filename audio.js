@@ -85,7 +85,10 @@
       const ctx = this.ensureContext();
       if (ctx.state === 'suspended') {
         try {
-          await ctx.resume();
+          await Promise.race([
+            ctx.resume(),
+            new Promise((resolve) => setTimeout(resolve, 1500)),
+          ]);
         } catch (_) {
           // ignore
         }

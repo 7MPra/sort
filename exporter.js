@@ -918,6 +918,102 @@
     return /AppleWebKit/i.test(ua) && !/Chrome|CriOS|FxiOS|EdgiOS|Edg|OPR|Android/i.test(ua);
   }
 
+  function withTimeout(promise, ms, errCode) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(errCode || 'TIMEOUT'));
+      }, ms);
+      Promise.resolve(promise).then(
+        (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  }
+
+  /**
+   * タブ非アクティブ化・画面暗転で requestAnimationFrame が止まっても書き出しが固まらないよう
+   * setTimeout(40ms) と競合させる UI イールド。
+   */
+  function yieldToUI() {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, 40);
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(done);
+      }
+    });
+  }
+
+  /**
+   * VideoEncoder / AudioEncoder のキュー詰まり・ストールによる無限ハングを防ぐバックプレッシャ待機。
+   * dequeue イベント＋タイマー監視で中止・エラー・ストール（無応答）を確実に検知する。
+   */
+  async function waitForEncoderQueue(encoder, maxQueue, checkAbort, getError, stallTimeoutMs = 8000) {
+    let lastSize = encoder.encodeQueueSize;
+    let lastProgressAt = performance.now();
+
+    while (encoder.encodeQueueSize > maxQueue) {
+      if (checkAbort) checkAbort();
+      const err = getError ? getError() : null;
+      if (err) throw err;
+      if (encoder.state !== 'configured') {
+        throw new Error('ENCODER_CLOSED');
+      }
+
+      const curSize = encoder.encodeQueueSize;
+      if (curSize < lastSize) {
+        lastSize = curSize;
+        lastProgressAt = performance.now();
+      } else if (performance.now() - lastProgressAt >= stallTimeoutMs) {
+        throw new Error('ENCODER_STALLED');
+      }
+
+      await new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (encoder.removeEventListener) {
+            try {
+              encoder.removeEventListener('dequeue', done);
+            } catch (_) {
+              // ignore
+            }
+          }
+          resolve();
+        };
+        const timer = setTimeout(done, 25);
+        if (encoder.addEventListener) {
+          try {
+            encoder.addEventListener('dequeue', done, { once: true });
+          } catch (_) {
+            // ignore
+          }
+        }
+      });
+    }
+  }
+
   function clampSample(v) {
     if (!Number.isFinite(v)) return 0;
     if (v > 0.98) return 0.98;
@@ -1065,7 +1161,7 @@
         encoder.encode(ad);
         ad.close();
       }
-      await encoder.flush();
+      await withTimeout(encoder.flush(), 3000, 'PROBE_ENC_FLUSH_TIMEOUT');
     } catch (_) {
       try {
         if (encoder.state !== 'closed') encoder.close();
@@ -1157,7 +1253,7 @@
           })
         );
       }
-      await decoder.flush();
+      await withTimeout(decoder.flush(), 3000, 'PROBE_DEC_FLUSH_TIMEOUT');
     } catch (_) {
       try {
         if (decoder.state !== 'closed') decoder.close();
@@ -1291,38 +1387,50 @@
     const totalFrames = audioBuffer.length;
     const frameBlock = isAac ? 1024 : 4800;
 
-    for (let offset = 0; offset < totalFrames; offset += frameBlock) {
+    const checkAbort = () => {
       if (onAbortCheck && onAbortCheck()) {
-        encoder.close();
         throw new Error('EXPORT_ABORTED');
       }
+    };
+
+    try {
+      for (let offset = 0; offset < totalFrames; offset += frameBlock) {
+        checkAbort();
+        if (encoderError) throw encoderError;
+
+        const rawCount = Math.min(frameBlock, totalFrames - offset);
+        // AAC では Safari WebCodecs のアライメント要件に合わせて 1024 サンプルにゼロパディング
+        const count = isAac ? 1024 : rawCount;
+        const packed = packAudioSamples(ch0, ch1, offset, rawCount, count, channels, inputFormat);
+
+        const audioData = new AudioData({
+          format: inputFormat,
+          sampleRate,
+          numberOfFrames: count,
+          numberOfChannels: channels,
+          timestamp: Math.round((offset / sampleRate) * 1_000_000),
+          data: packed,
+        });
+
+        encoder.encode(audioData);
+        audioData.close();
+
+        if (encoder.encodeQueueSize > 8) {
+          await waitForEncoderQueue(encoder, 8, checkAbort, () => encoderError, 8000);
+        }
+      }
+
+      await withTimeout(encoder.flush(), 15000, 'AUDIO_FLUSH_TIMEOUT');
       if (encoderError) throw encoderError;
-
-      const rawCount = Math.min(frameBlock, totalFrames - offset);
-      // AAC では Safari WebCodecs のアライメント要件に合わせて 1024 サンプルにゼロパディング
-      const count = isAac ? 1024 : rawCount;
-      const packed = packAudioSamples(ch0, ch1, offset, rawCount, count, channels, inputFormat);
-
-      const audioData = new AudioData({
-        format: inputFormat,
-        sampleRate,
-        numberOfFrames: count,
-        numberOfChannels: channels,
-        timestamp: Math.round((offset / sampleRate) * 1_000_000),
-        data: packed,
-      });
-
-      encoder.encode(audioData);
-      audioData.close();
-
-      while (encoder.encodeQueueSize > 16) {
-        await new Promise((r) => setTimeout(r, 0));
+    } finally {
+      if (encoder.state !== 'closed') {
+        try {
+          encoder.close();
+        } catch (_) {
+          // ignore
+        }
       }
     }
-
-    await encoder.flush();
-    encoder.close();
-    if (encoderError) throw encoderError;
 
     return {
       chunks,
@@ -1398,11 +1506,14 @@
       const aac = await probeAac();
       if (!aac) return null;
 
-      // WebKit では High Profile でエンコーダがストールする既知問題があるため Constrained Baseline を優先
+      // WebKit では High/Main Profile でエンコーダがストールする既知問題（Bug 324827/324943）があるため
+      // Constrained Baseline (42c0 / 42e0) + latencyMode:'realtime' を最優先する
       const h264Candidates = isSafariWebKit()
         ? [
+            'avc1.42c02a', // Constrained Baseline L4.2
             'avc1.42e02a', // Constrained Baseline L4.2
             'avc1.42e028', // Constrained Baseline L4.0
+            'avc1.42c01f', // Constrained Baseline L3.1
             'avc1.42002a', // Baseline L4.2
             'avc1.42001f', // Baseline L3.1
             'avc1.4d002a', // Main L4.2
@@ -1426,6 +1537,15 @@
             framerate: fps,
             bitrate,
             bitrateMode: 'variable',
+            latencyMode: 'realtime',
+            avc: { format: 'avc' },
+          },
+          {
+            codec,
+            width,
+            height,
+            framerate: fps,
+            bitrate,
             latencyMode: 'realtime',
             avc: { format: 'avc' },
           },
@@ -1666,7 +1786,11 @@
         const decodeTarget =
           audioContext ||
           new (root.OfflineAudioContext || root.webkitOfflineAudioContext)(2, 1, audioSampleRate);
-        videoAudioBuffer = await decodeTarget.decodeAudioData(ab.slice(0));
+        videoAudioBuffer = await withTimeout(
+          decodeTarget.decodeAudioData(ab.slice(0)),
+          10000,
+          'AUDIO_DECODE_TIMEOUT'
+        );
       } catch (_) {
         videoAudioBuffer = null;
       }
@@ -1714,7 +1838,7 @@
     checkAbort();
     report(0.18);
 
-    // 4. 動画素材フレーム抽出用の一時 <video>
+    // 4. 動画素材フレーム抽出用の一時 <video>（タイムアウト付きでロード待ちハングを防ぐ）
     let seekVideo = null;
     if (hasVideo) {
       seekVideo = document.createElement('video');
@@ -1725,209 +1849,308 @@
       seekVideo.preload = 'auto';
       seekVideo.src = sourceVideoUrl;
       await new Promise((resolve) => {
-        const done = () => resolve();
+        if (seekVideo.readyState >= 2) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          seekVideo.removeEventListener('loadeddata', done);
+          seekVideo.removeEventListener('canplay', done);
+          seekVideo.removeEventListener('error', done);
+          resolve();
+        };
+        const timer = setTimeout(done, 4000);
         seekVideo.addEventListener('loadeddata', done, { once: true });
+        seekVideo.addEventListener('canplay', done, { once: true });
         seekVideo.addEventListener('error', done, { once: true });
-        seekVideo.load();
+        try {
+          seekVideo.load();
+        } catch (_) {
+          done();
+        }
       });
     }
 
-    // 5. VideoEncoder で全フレームをオフライン描画＆エンコード
-    const videoChunks = [];
-    let videoDecoderDesc = null;
-    let encoderError = null;
+    // 5. VideoEncoder で全フレームをオフライン描画＆エンコード（ストール検知＆ソフトウェア自動リトライ付き）
     const frameDurationUs = Math.round(1_000_000 / fps);
-
-    const videoEncoder = new VideoEncoder({
-      output: (chunk, meta) => {
-        if (!videoDecoderDesc && meta && meta.decoderConfig && meta.decoderConfig.description) {
-          const desc = meta.decoderConfig.description;
-          videoDecoderDesc =
-            desc instanceof ArrayBuffer
-              ? new Uint8Array(desc)
-              : new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength);
-        }
-        const data = new Uint8Array(chunk.byteLength);
-        chunk.copyTo(data);
-        videoChunks.push({
-          timestampUs: Number.isFinite(chunk.timestamp) ? chunk.timestamp : videoChunks.length * frameDurationUs,
-          durationUs: Number.isFinite(chunk.duration) && chunk.duration > 0 ? chunk.duration : frameDurationUs,
-          isKeyframe: chunk.type === 'key',
-          data,
-        });
-      },
-      error: (err) => {
-        encoderError = err;
-      },
-    });
-    videoEncoder.configure(pipeline.videoConfig);
-
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     const ctx = canvas.getContext('2d', { alpha: false });
-
-    const arr = initialArray.slice();
-    let curStepIdx = 0;
-    let curStepAcc = 0;
     const alpha = highlightOpacity;
     const keyframeInterval = Math.max(1, fps * 2);
 
-    const drawSlices = (activeCompare, activeWrite, phase, sweepIndex, fadeProgress) => {
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(0, 0, width, height);
+    const runVideoEncodePass = async (videoConfig) => {
+      const chunks = [];
+      let decoderDesc = null;
+      let encErr = null;
 
-      for (let i = 0; i < sliceCount; i++) {
-        const val = arr[i];
-        const dstX = Math.round((i * width) / sliceCount);
-        const dstX2 = Math.round(((i + 1) * width) / sliceCount);
-        const dstW = dstX2 - dstX;
-        const srcX = Math.round((val * width) / sliceCount);
-        const srcX2 = Math.round(((val + 1) * width) / sliceCount);
-        const srcW = srcX2 - srcX;
-        if (dstW > 0 && srcW > 0) {
-          const useAfter =
-            Boolean(afterPreparedCanvas) &&
-            ((phase === 'sweep' && i < sweepIndex) || phase === 'fadeout' || phase === 'outro');
-          const srcCanvas = useAfter ? afterPreparedCanvas : preparedCanvas;
-          ctx.drawImage(srcCanvas, srcX, 0, srcW, height, dstX, 0, dstW, height);
+      const videoEncoder = new VideoEncoder({
+        output: (chunk, meta) => {
+          if (!decoderDesc && meta && meta.decoderConfig && meta.decoderConfig.description) {
+            const desc = meta.decoderConfig.description;
+            decoderDesc =
+              desc instanceof ArrayBuffer
+                ? new Uint8Array(desc)
+                : new Uint8Array(desc.buffer, desc.byteOffset, desc.byteLength);
+          }
+          const data = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(data);
+          chunks.push({
+            timestampUs: Number.isFinite(chunk.timestamp) ? chunk.timestamp : chunks.length * frameDurationUs,
+            durationUs: Number.isFinite(chunk.duration) && chunk.duration > 0 ? chunk.duration : frameDurationUs,
+            isKeyframe: chunk.type === 'key',
+            data,
+          });
+        },
+        error: (err) => {
+          encErr = err;
+        },
+      });
+      videoEncoder.configure(videoConfig);
+
+      const arr = initialArray.slice();
+      let curStepIdx = 0;
+      let curStepAcc = 0;
+
+      const drawSlices = (activeCompare, activeWrite, phase, sweepIndex, fadeProgress) => {
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, width, height);
+
+        for (let i = 0; i < sliceCount; i++) {
+          const val = arr[i];
+          const dstX = Math.round((i * width) / sliceCount);
+          const dstX2 = Math.round(((i + 1) * width) / sliceCount);
+          const dstW = dstX2 - dstX;
+          const srcX = Math.round((val * width) / sliceCount);
+          const srcX2 = Math.round(((val + 1) * width) / sliceCount);
+          const srcW = srcX2 - srcX;
+          if (dstW > 0 && srcW > 0) {
+            const useAfter =
+              Boolean(afterPreparedCanvas) &&
+              ((phase === 'sweep' && i < sweepIndex) || phase === 'fadeout' || phase === 'outro');
+            const srcCanvas = useAfter ? afterPreparedCanvas : preparedCanvas;
+            ctx.drawImage(srcCanvas, srcX, 0, srcW, height, dstX, 0, dstW, height);
+          }
         }
-      }
 
-      if (showGrid && sliceCount <= 160) {
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        for (let i = 1; i < sliceCount; i++) {
-          const x = Math.round((i * width) / sliceCount) + 0.5;
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, height);
+        if (showGrid && sliceCount <= 160) {
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let i = 1; i < sliceCount; i++) {
+            const x = Math.round((i * width) / sliceCount) + 0.5;
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x, height);
+          }
+          ctx.stroke();
         }
-        ctx.stroke();
-      }
 
-      const hl = (idx, fill, border) => {
-        if (idx < 0 || idx >= sliceCount) return;
-        const x = Math.round((idx * width) / sliceCount);
-        const x2 = Math.round(((idx + 1) * width) / sliceCount);
-        const cw = Math.max(1, x2 - x);
-        ctx.fillStyle = fill;
-        ctx.fillRect(x, 0, cw, height);
-        if (border) {
-          const bh = Math.max(4, Math.round(height * 0.012));
-          ctx.fillStyle = border;
-          ctx.fillRect(x, 0, cw, bh);
-          ctx.fillRect(x, height - bh, cw, bh);
+        const hl = (idx, fill, border) => {
+          if (idx < 0 || idx >= sliceCount) return;
+          const x = Math.round((idx * width) / sliceCount);
+          const x2 = Math.round(((idx + 1) * width) / sliceCount);
+          const cw = Math.max(1, x2 - x);
+          ctx.fillStyle = fill;
+          ctx.fillRect(x, 0, cw, height);
+          if (border) {
+            const bh = Math.max(4, Math.round(height * 0.012));
+            ctx.fillStyle = border;
+            ctx.fillRect(x, 0, cw, bh);
+            ctx.fillRect(x, height - bh, cw, bh);
+          }
+        };
+
+        if (phase === 'sorting') {
+          for (const idx of activeCompare) {
+            if (!activeWrite.includes(idx)) {
+              hl(idx, `rgba(250, 204, 21, ${alpha * 0.65})`, null);
+            }
+          }
+          for (const idx of activeWrite) {
+            hl(idx, `rgba(239, 68, 68, ${alpha})`, `rgba(254, 202, 202, ${Math.min(1, alpha + 0.35)})`);
+          }
+        } else if (phase === 'sweep') {
+          const head = sweepIndex - 1;
+          for (let i = 0; i < sweepIndex; i++) {
+            if (i === head) {
+              hl(i, `rgba(187, 247, 208, ${Math.min(0.92, alpha + 0.32)})`, '#ffffff');
+            } else {
+              hl(i, `rgba(34, 197, 94, ${alpha * 0.78})`, `rgba(134, 239, 172, ${Math.min(1, alpha + 0.2)})`);
+            }
+          }
+        } else if (phase === 'fadeout') {
+          const rem = 1 - fadeProgress;
+          if (rem > 0.005) {
+            ctx.fillStyle = `rgba(34, 197, 94, ${alpha * 0.78 * rem})`;
+            ctx.fillRect(0, 0, width, height);
+          }
         }
       };
 
-      if (phase === 'sorting') {
-        for (const idx of activeCompare) {
-          if (!activeWrite.includes(idx)) {
-            hl(idx, `rgba(250, 204, 21, ${alpha * 0.65})`, null);
+      try {
+        let lastYield = performance.now();
+
+        for (let f = 0; f < totalFrames; f++) {
+          checkAbort();
+          if (encErr) throw encErr;
+          if (videoEncoder.state !== 'configured') {
+            throw new Error('VIDEO_ENCODER_CLOSED');
           }
-        }
-        for (const idx of activeWrite) {
-          hl(idx, `rgba(239, 68, 68, ${alpha})`, `rgba(254, 202, 202, ${Math.min(1, alpha + 0.35)})`);
-        }
-      } else if (phase === 'sweep') {
-        const head = sweepIndex - 1;
-        for (let i = 0; i < sweepIndex; i++) {
-          if (i === head) {
-            hl(i, `rgba(187, 247, 208, ${Math.min(0.92, alpha + 0.32)})`, '#ffffff');
+
+          if (f < introFrames) {
+            drawSlices([], [], 'intro', 0, 0);
+          } else if (f < introFrames + sortFrames) {
+            curStepAcc += dt * stepsPerSec;
+            const count = Math.floor(curStepAcc);
+            curStepAcc -= count;
+            let lastCompare = [];
+            let lastWrite = [];
+            for (let k = 0; k < count && curStepIdx < steps.length; k++) {
+              const st = steps[curStepIdx++];
+              if (st.t === 'c') {
+                lastCompare = [st.a, st.b];
+              } else if (st.t === 's') {
+                const tmp = arr[st.a];
+                arr[st.a] = arr[st.b];
+                arr[st.b] = tmp;
+                lastWrite = [st.a, st.b];
+              } else if (st.t === 'w') {
+                arr[st.a] = st.v;
+                lastWrite = st.b >= 0 && st.b !== st.a ? [st.a, st.b] : [st.a];
+              }
+            }
+            drawSlices(lastCompare, lastWrite, 'sorting', 0, 0);
+          } else if (f < introFrames + sortFrames + sweepFrames) {
+            const sf = f - (introFrames + sortFrames);
+            const sweepIndex = Math.min(sliceCount, Math.floor(((sf + 1) / sweepFrames) * sliceCount));
+            drawSlices([], [], 'sweep', sweepIndex, 0);
+          } else if (f < introFrames + sortFrames + sweepFrames + fadeFrames) {
+            const ff = f - (introFrames + sortFrames + sweepFrames);
+            const fadeProgress = Math.min(1, (ff + 1) / fadeFrames);
+            drawSlices([], [], 'fadeout', sliceCount, fadeProgress);
+          } else if (hasVideo && f < introFrames + sortFrames + sweepFrames + fadeFrames + videoFrames) {
+            const vf = f - (introFrames + sortFrames + sweepFrames + fadeFrames);
+            const targetTime = videoStartTime + vf * dt;
+            await seekVideoElement(seekVideo, targetTime);
+            drawSourceToContext(ctx, seekVideo, seekVideo.videoWidth, seekVideo.videoHeight, width, height, imageFit);
+          } else if (hasVideo && seekVideo) {
+            drawSourceToContext(ctx, seekVideo, seekVideo.videoWidth, seekVideo.videoHeight, width, height, imageFit);
           } else {
-            hl(i, `rgba(34, 197, 94, ${alpha * 0.78})`, `rgba(134, 239, 172, ${Math.min(1, alpha + 0.2)})`);
+            drawSlices([], [], 'outro', sliceCount, 1);
+          }
+
+          const timestampUs = Math.round((f * 1_000_000) / fps);
+          const videoFrame = new VideoFrame(canvas, {
+            timestamp: timestampUs,
+            duration: frameDurationUs,
+          });
+          videoEncoder.encode(videoFrame, { keyFrame: f % keyframeInterval === 0 });
+          videoFrame.close();
+
+          // VideoToolbox / GPU サーフェス枯渇を防ぐため同時キュー上限を 3 に抑制し、ストール監視付きで待機
+          if (videoEncoder.encodeQueueSize > 3) {
+            await waitForEncoderQueue(videoEncoder, 3, checkAbort, () => encErr, 8000);
+          }
+
+          const now = performance.now();
+          if (now - lastYield >= 24) {
+            lastYield = now;
+            report(0.18 + ((f + 1) / totalFrames) * 0.78);
+            await yieldToUI();
           }
         }
-      } else if (phase === 'fadeout') {
-        const rem = 1 - fadeProgress;
-        if (rem > 0.005) {
-          ctx.fillStyle = `rgba(34, 197, 94, ${alpha * 0.78 * rem})`;
-          ctx.fillRect(0, 0, width, height);
+
+        try {
+          await withTimeout(videoEncoder.flush(), 15000, 'VIDEO_FLUSH_TIMEOUT');
+        } catch (flushErr) {
+          // ほぼ全フレーム出力済みならハング扱いせずそのまま完了させる
+          if (
+            flushErr &&
+            flushErr.message === 'VIDEO_FLUSH_TIMEOUT' &&
+            chunks.length >= Math.max(1, totalFrames - 4)
+          ) {
+            // proceed with emitted chunks
+          } else {
+            throw flushErr;
+          }
+        }
+        if (encErr) throw encErr;
+        if (chunks.length === 0) throw new Error('VIDEO_ENCODE_EMPTY');
+        return { videoChunks: chunks, videoDecoderDesc: decoderDesc };
+      } finally {
+        if (videoEncoder.state !== 'closed') {
+          try {
+            videoEncoder.close();
+          } catch (_) {
+            // ignore
+          }
         }
       }
     };
 
+    let videoChunks = [];
+    let videoDecoderDesc = null;
     try {
-      let lastYield = performance.now();
-
-      for (let f = 0; f < totalFrames; f++) {
-        checkAbort();
-        if (encoderError) throw encoderError;
-
-        if (f < introFrames) {
-          drawSlices([], [], 'intro', 0, 0);
-        } else if (f < introFrames + sortFrames) {
-          curStepAcc += dt * stepsPerSec;
-          const count = Math.floor(curStepAcc);
-          curStepAcc -= count;
-          let lastCompare = [];
-          let lastWrite = [];
-          for (let k = 0; k < count && curStepIdx < steps.length; k++) {
-            const st = steps[curStepIdx++];
-            if (st.t === 'c') {
-              lastCompare = [st.a, st.b];
-            } else if (st.t === 's') {
-              const tmp = arr[st.a];
-              arr[st.a] = arr[st.b];
-              arr[st.b] = tmp;
-              lastWrite = [st.a, st.b];
-            } else if (st.t === 'w') {
-              arr[st.a] = st.v;
-              lastWrite = st.b >= 0 && st.b !== st.a ? [st.a, st.b] : [st.a];
-            }
+      try {
+        const pass = await runVideoEncodePass(pipeline.videoConfig);
+        videoChunks = pass.videoChunks;
+        videoDecoderDesc = pass.videoDecoderDesc;
+      } catch (firstErr) {
+        if (firstErr && firstErr.message === 'EXPORT_ABORTED') throw firstErr;
+        const isStall =
+          firstErr &&
+          (firstErr.message === 'ENCODER_STALLED' ||
+            firstErr.message === 'VIDEO_FLUSH_TIMEOUT' ||
+            firstErr.message === 'VIDEO_ENCODER_CLOSED' ||
+            firstErr.message === 'VIDEO_ENCODE_EMPTY');
+        if (!isStall || pipeline.container !== 'mp4') {
+          throw firstErr;
+        }
+        // ハードウェアエンコーダのランダムストール時、Constrained Baseline + software で自動リトライ
+        const retryConfigs = [
+          {
+            codec: 'avc1.42c02a',
+            width,
+            height,
+            framerate: fps,
+            bitrate: pipeline.videoConfig.bitrate,
+            latencyMode: 'realtime',
+            hardwareAcceleration: 'prefer-software',
+            avc: { format: 'avc' },
+          },
+          {
+            codec: 'avc1.42001f',
+            width,
+            height,
+            framerate: fps,
+            bitrate: pipeline.videoConfig.bitrate,
+            latencyMode: 'realtime',
+            hardwareAcceleration: 'prefer-software',
+            avc: { format: 'avc' },
+          },
+        ];
+        let recovered = null;
+        for (const rcfg of retryConfigs) {
+          try {
+            const sup = await VideoEncoder.isConfigSupported(rcfg);
+            if (!sup || !sup.supported) continue;
+            report(0.18);
+            recovered = await runVideoEncodePass(rcfg);
+            break;
+          } catch (retryErr) {
+            if (retryErr && retryErr.message === 'EXPORT_ABORTED') throw retryErr;
           }
-          drawSlices(lastCompare, lastWrite, 'sorting', 0, 0);
-        } else if (f < introFrames + sortFrames + sweepFrames) {
-          const sf = f - (introFrames + sortFrames);
-          const sweepIndex = Math.min(sliceCount, Math.floor(((sf + 1) / sweepFrames) * sliceCount));
-          drawSlices([], [], 'sweep', sweepIndex, 0);
-        } else if (f < introFrames + sortFrames + sweepFrames + fadeFrames) {
-          const ff = f - (introFrames + sortFrames + sweepFrames);
-          const fadeProgress = Math.min(1, (ff + 1) / fadeFrames);
-          drawSlices([], [], 'fadeout', sliceCount, fadeProgress);
-        } else if (hasVideo && f < introFrames + sortFrames + sweepFrames + fadeFrames + videoFrames) {
-          const vf = f - (introFrames + sortFrames + sweepFrames + fadeFrames);
-          const targetTime = videoStartTime + vf * dt;
-          await seekVideoElement(seekVideo, targetTime);
-          drawSourceToContext(ctx, seekVideo, seekVideo.videoWidth, seekVideo.videoHeight, width, height, imageFit);
-        } else if (hasVideo && seekVideo) {
-          drawSourceToContext(ctx, seekVideo, seekVideo.videoWidth, seekVideo.videoHeight, width, height, imageFit);
-        } else {
-          drawSlices([], [], 'outro', sliceCount, 1);
         }
-
-        const timestampUs = Math.round((f * 1_000_000) / fps);
-        const videoFrame = new VideoFrame(canvas, {
-          timestamp: timestampUs,
-          duration: frameDurationUs,
-        });
-        videoEncoder.encode(videoFrame, { keyFrame: f % keyframeInterval === 0 });
-        videoFrame.close();
-
-        while (videoEncoder.encodeQueueSize > 8) {
-          await new Promise((r) => setTimeout(r, 0));
-        }
-
-        const now = performance.now();
-        if (now - lastYield >= 24) {
-          lastYield = now;
-          report(0.18 + ((f + 1) / totalFrames) * 0.78);
-          await new Promise((r) => requestAnimationFrame(r));
-        }
+        if (!recovered) throw firstErr;
+        videoChunks = recovered.videoChunks;
+        videoDecoderDesc = recovered.videoDecoderDesc;
       }
-
-      await videoEncoder.flush();
-      videoEncoder.close();
-      if (encoderError) throw encoderError;
     } finally {
-      if (videoEncoder.state !== 'closed') {
-        try {
-          videoEncoder.close();
-        } catch (_) {
-          // ignore
-        }
-      }
       if (seekVideo) {
         try {
           seekVideo.pause();

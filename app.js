@@ -561,7 +561,10 @@
           : v
           ? v.duration || Infinity
           : 0;
-      if (!v || endedFlag || v.ended || v.currentTime >= targetEnd - 0.015) {
+      const maxRemaining = v && Number.isFinite(targetEnd) ? Math.max(0.1, targetEnd - post.startTime) : 0;
+      state.phaseElapsed += dt;
+      const videoStalled = maxRemaining > 0 && state.phaseElapsed >= maxRemaining + 1.5;
+      if (!v || endedFlag || v.ended || v.currentTime >= targetEnd - 0.015 || videoStalled) {
         if (v && !v.paused) {
           v.pause();
         }
@@ -1142,95 +1145,146 @@
 
     // AudioContext が完全に running に遷移してから MediaRecorder へ接続する（iOS Safari 無音・ノイズ対策）
     await soundEngine.ensureRunning();
-
-    const safari = isSafariWebKit();
-    const chosen = chooseMimeType(state.exportFormat);
-    state.recordingMime = chosen.mime;
-    state.recordingExt = chosen.ext;
-    state.recordedChunks = [];
-
-    const audioStream = soundEngine.startRecordingStream();
-    const videoStream = mainCanvas.captureStream(state.fps);
-    const combinedStream = new MediaStream([
-      ...videoStream.getVideoTracks(),
-      ...audioStream.getAudioTracks(),
-    ]);
-
-    const videoBitsPerSecond = window.VideoExporter
-      ? window.VideoExporter.calcTargetVideoBitrate(state.width, state.height, state.fps)
-      : 2_500_000;
-
-    // iOS Safari では audioBitsPerSecond を強制指定すると CoreAudio と不整合を起こすことがあるため省略
-    const recOptions = safari
-      ? { videoBitsPerSecond }
-      : { videoBitsPerSecond, audioBitsPerSecond: 192_000 };
-    if (chosen.mime) {
-      recOptions.mimeType = chosen.mime;
+    if (state.recordingAborted) {
+      state.isRecording = false;
+      setRecordingUI(false);
+      return;
     }
 
-    let recorder;
     try {
-      recorder = new MediaRecorder(combinedStream, recOptions);
-    } catch (_) {
-      recorder = new MediaRecorder(combinedStream);
-    }
+      const safari = isSafariWebKit();
+      const chosen = chooseMimeType(state.exportFormat);
+      state.recordingMime = chosen.mime;
+      state.recordingExt = chosen.ext;
+      state.recordedChunks = [];
 
-    if (recorder.mimeType) {
-      state.recordingMime = recorder.mimeType;
-      if (recorder.mimeType.includes('mp4')) {
-        state.recordingExt = 'mp4';
-      } else if (recorder.mimeType.includes('webm')) {
-        state.recordingExt = 'webm';
+      const audioStream = soundEngine.startRecordingStream();
+      const videoStream = mainCanvas.captureStream(state.fps);
+      const combinedStream = new MediaStream([
+        ...videoStream.getVideoTracks(),
+        ...audioStream.getAudioTracks(),
+      ]);
+
+      const videoBitsPerSecond = window.VideoExporter
+        ? window.VideoExporter.calcTargetVideoBitrate(state.width, state.height, state.fps)
+        : 2_500_000;
+
+      // iOS Safari では audioBitsPerSecond を強制指定すると CoreAudio と不整合を起こすことがあるため省略
+      const recOptions = safari
+        ? { videoBitsPerSecond }
+        : { videoBitsPerSecond, audioBitsPerSecond: 192_000 };
+      if (chosen.mime) {
+        recOptions.mimeType = chosen.mime;
       }
-    }
 
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) {
-        state.recordedChunks.push(e.data);
+      let recorder;
+      try {
+        recorder = new MediaRecorder(combinedStream, recOptions);
+      } catch (_) {
+        recorder = new MediaRecorder(combinedStream);
       }
-    };
 
-    recorder.onstop = () => {
+      if (recorder.mimeType) {
+        state.recordingMime = recorder.mimeType;
+        if (recorder.mimeType.includes('mp4')) {
+          state.recordingExt = 'mp4';
+        } else if (recorder.mimeType.includes('webm')) {
+          state.recordingExt = 'webm';
+        }
+      }
+
+      let finalized = false;
+      const completeRecorder = () => {
+        if (finalized) return;
+        finalized = true;
+        if (state.recorderStopTimer) {
+          clearTimeout(state.recorderStopTimer);
+          state.recorderStopTimer = null;
+        }
+        soundEngine.stopRecordingStream();
+        state.mediaRecorder = null;
+        state.isRecording = false;
+        setRecordingUI(false);
+
+        if (state.recordingAborted || state.recordedChunks.length === 0) {
+          return;
+        }
+
+        const blobType = state.recordingMime || (state.recordingExt === 'mp4' ? 'video/mp4' : 'video/webm');
+        const blob = new Blob(state.recordedChunks, { type: blobType });
+        const durSec = (performance.now() - state.recordingStartTime) / 1000;
+        showExportResult(blob, state.recordingExt, durSec);
+      };
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          state.recordedChunks.push(e.data);
+        }
+      };
+
+      recorder.onstop = completeRecorder;
+      recorder.onerror = (err) => {
+        console.warn('MediaRecorder error:', err);
+        completeRecorder();
+      };
+
+      state.mediaRecorder = recorder;
+      state.completeRecorder = completeRecorder;
+      render();
+      // iOS Safari の video/mp4 は timeslice 分割でチャンク破損・ノイズ化することがあるため一括書き出し
+      if (safari) {
+        recorder.start();
+      } else {
+        recorder.start(1000);
+      }
+      startPlayback();
+    } catch (recErr) {
+      console.warn('MediaRecorder fallback failed:', recErr);
       soundEngine.stopRecordingStream();
       state.mediaRecorder = null;
       state.isRecording = false;
       setRecordingUI(false);
-
-      if (state.recordingAborted || state.recordedChunks.length === 0) {
-        return;
-      }
-
-      const blobType = state.recordingMime || (state.recordingExt === 'mp4' ? 'video/mp4' : 'video/webm');
-      const blob = new Blob(state.recordedChunks, { type: blobType });
-      const durSec = (performance.now() - state.recordingStartTime) / 1000;
-      showExportResult(blob, state.recordingExt, durSec);
-    };
-
-    state.mediaRecorder = recorder;
-    render();
-    // iOS Safari の video/mp4 は timeslice 分割でチャンク破損・ノイズ化することがあるため一括書き出し
-    if (safari) {
-      recorder.start();
-    } else {
-      recorder.start(1000);
     }
-    startPlayback();
   }
 
   function finalizeRecording() {
     if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') {
-      state.mediaRecorder.stop();
+      try {
+        state.mediaRecorder.stop();
+      } catch (_) {
+        if (state.completeRecorder) state.completeRecorder();
+        return;
+      }
+      // Safari 等で onstop が発火しないまま固まるケースの安全タイマー
+      if (state.recorderStopTimer) clearTimeout(state.recorderStopTimer);
+      state.recorderStopTimer = setTimeout(() => {
+        if (state.completeRecorder) state.completeRecorder();
+      }, 5000);
+    } else if (state.completeRecorder) {
+      state.completeRecorder();
+    } else {
+      state.isRecording = false;
+      setRecordingUI(false);
     }
-    state.isRecording = false;
   }
 
   function abortRecording() {
     state.recordingAborted = true;
+    if (state.recorderStopTimer) {
+      clearTimeout(state.recorderStopTimer);
+      state.recorderStopTimer = null;
+    }
     if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') {
-      state.mediaRecorder.stop();
+      try {
+        state.mediaRecorder.stop();
+      } catch (_) {
+        // ignore
+      }
       state.mediaRecorder = null;
     }
+    state.completeRecorder = null;
     state.isRecording = false;
+    pausePlayback();
     soundEngine.stopRecordingStream();
     setRecordingUI(false);
   }
