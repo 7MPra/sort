@@ -403,7 +403,7 @@
 
   function stopPlayback() {
     if (state.isRecording) {
-      abortRecording();
+      abortRecording('stopPlayback', new Error().stack);
     }
     pausePlayback();
   }
@@ -1357,6 +1357,7 @@
 
     state.recordingAborted = false;
     state.isRecording = true;
+    state.recordingStartedAt = performance.now();
     state.mediaRecorder = null;
     state.lastMrPhase = '';
     state.lastMrLogAt = 0;
@@ -1614,8 +1615,13 @@
     }
   }
 
-  function abortRecording() {
+  function abortRecording(reason = 'unknown', stack = '', ev = null) {
     exportLogger.log('abort', 'abortRecording called', {
+      reason,
+      sinceStartMs: Math.round(performance.now() - (state.recordingStartedAt || 0)),
+      isTrusted: ev ? ev.isTrusted : null,
+      pointerType: ev ? ev.pointerType || '' : '',
+      stack: stack ? String(stack).split('\n').slice(1, 5).map((s) => s.trim()).join(' < ') : '',
       phase: state.phase,
       hasMR: Boolean(state.mediaRecorder),
       mrState: state.mediaRecorder ? state.mediaRecorder.state : null,
@@ -2430,9 +2436,14 @@
       regenerateShuffle(true);
     });
 
-    btnExport.addEventListener('click', () => {
+    btnExport.addEventListener('click', (e) => {
       if (state.isRecording) {
-        abortRecording();
+        // 押した直後に同じ位置が「中止」に変わるため、iOS の2度タップで誤中止されていた
+        if (!window.confirm('書き出しを中止しますか？')) {
+          exportLogger.log('abort', 'abort tap cancelled by user', { pointerType: e.pointerType || '', sinceStartMs: Math.round(performance.now() - (state.recordingStartedAt || 0)) });
+          return;
+        }
+        abortRecording('exportButton', '', e);
       } else {
         startExport();
       }
