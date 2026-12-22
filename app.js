@@ -369,6 +369,9 @@
       resetToInitialState();
       state.phase = state.introDelay > 0 ? 'intro' : 'sorting';
       state.phaseElapsed = 0;
+      // ソート後の再生はタップから離れて拒否されるので、タップ中に一度再生して許可を得ておく
+      const post = getActivePostVideo();
+      if (post && post.video && !state.isRecording) warmUpVideoForIOS(post.video, post.startTime);
     } else if (state.phase === 'sweep') {
       soundEngine.startSweep(state.currentArray, state.sliceCount, state.sweepTotalDuration, state.phaseElapsed);
     } else if (state.phase === 'video') {
@@ -1516,6 +1519,15 @@
           name: err ? err.name : null,
           msg: err ? err.message : String(err),
         });
+        if (err && err.message === 'SOURCE_VIDEO_UNREADABLE') {
+          exportLogger.log('issue', 'source-video-unreadable');
+          state.isRecording = false;
+          exportLogger.stopHeartbeat();
+          exportLogger.setStatus('error', true);
+          setRecordingUI(false);
+          alert('動画ファイルを読み込めなくなりました。動画を選び直してください。');
+          return;
+        }
         if (err && err.message === 'EXPORT_ABORTED') {
           state.isRecording = false;
           exportLogger.stopHeartbeat();
@@ -1628,6 +1640,7 @@
         if (state.recordingAborted || state.recordedChunks.length === 0) {
           if (!state.recordingAborted) exportLogger.log('issue', 'mr-empty');
           exportLogger.setStatus(state.recordingAborted ? 'aborted' : 'mr-empty', true);
+          if (!state.recordingAborted) alert('書き出しに失敗しました。もう一度お試しください。');
           return;
         }
 
@@ -1999,6 +2012,20 @@
     }
   }
 
+  /**
+   * Android では選択したファイルの読み取り許可が後から切れ、書き出し時に開けなくなるため、選択時に複製する。
+   * shortcut: メモリ不足を避けて 300MB まで。超えるファイルは従来どおり直接参照する
+   */
+  async function snapshotFile(file) {
+    if (!/Android/i.test(navigator.userAgent) || file.size > 300 * 1024 * 1024) return file;
+    try {
+      return new File([await file.arrayBuffer()], file.name, { type: file.type });
+    } catch (err) {
+      exportLogger.issue('file-snapshot-failed', { ...fileInfo(file), err: String(err) });
+      return file;
+    }
+  }
+
   // ファイル名は個人情報になりうるのでログに含めない
   function fileInfo(file) {
     return { type: file.type, ext: (file.name.match(/\.(\w{1,8})$/) || [])[1] || '', size: file.size };
@@ -2041,11 +2068,12 @@
     img.src = url;
   }
 
-  function loadVideoFile(file) {
+  async function loadVideoFile(file) {
     if (!file || !file.type.startsWith('video/')) return;
     stopPlayback();
     imageFileName.textContent = `${file.name} を読み込み中`;
 
+    file = await snapshotFile(file);
     const url = URL.createObjectURL(file);
     const video = document.createElement('video');
     video.playsInline = true;
@@ -2314,11 +2342,12 @@
     img.src = url;
   }
 
-  function loadAfterVideoFile(file) {
+  async function loadAfterVideoFile(file) {
     if (!file || !file.type.startsWith('video/')) return;
     stopPlayback();
     afterMediaFileName.textContent = `${file.name} を読み込み中`;
 
+    file = await snapshotFile(file);
     const url = URL.createObjectURL(file);
     const video = document.createElement('video');
     video.playsInline = true;

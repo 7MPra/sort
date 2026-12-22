@@ -1006,6 +1006,115 @@
     return peak;
   }
 
+  /**
+   * MOV / MP4 から最初の AAC 音声トラックを取り出し、ADTS（単体の .aac）にして返す。無ければ null。
+   * iOS の decodeAudioData は iPhone 撮影の .mov を扱えないため。
+   * shortcut: 断片化 MP4 と AAC 以外は非対応。該当ファイルの失敗がログに出たら対応する
+   */
+  function extractAacAsAdts(arrayBuffer) {
+    const view = new DataView(arrayBuffer);
+    const bytes = new Uint8Array(arrayBuffer);
+    const boxes = (start, end) => {
+      const out = {};
+      const list = [];
+      let p = start;
+      while (p + 8 <= end) {
+        let size = view.getUint32(p);
+        let head = 8;
+        if (size === 1 && p + 16 <= end) {
+          size = Number(view.getBigUint64(p + 8));
+          head = 16;
+        } else if (size === 0) {
+          size = end - p;
+        }
+        if (size < head || p + size > end) break;
+        const type = String.fromCharCode(...bytes.subarray(p + 4, p + 8));
+        const box = { type, start: p + head, end: p + size };
+        list.push(box);
+        if (!out[type]) out[type] = box;
+        p += size;
+      }
+      out.list = list;
+      return out;
+    };
+
+    const moov = boxes(0, bytes.length).moov;
+    if (!moov) return null;
+    for (const trak of boxes(moov.start, moov.end).list.filter((b) => b.type === 'trak')) {
+      const mdia = boxes(trak.start, trak.end).mdia;
+      const minf = mdia && boxes(mdia.start, mdia.end).minf;
+      const stbl = minf && boxes(minf.start, minf.end).stbl;
+      if (!stbl) continue;
+      const t = boxes(stbl.start, stbl.end);
+      const offsets = t.stco || t.co64;
+      if (!t.stsd || !t.stsz || !t.stsc || !offsets) continue;
+      const entry = boxes(t.stsd.start + 8, t.stsd.end).mp4a;
+      if (!entry) continue;
+
+      // MOV では esds が wave ボックスの中にあるため、階層を追わず名前で探す
+      let asc = null;
+      for (let p = entry.start; p + 12 < entry.end && !asc; p++) {
+        if (bytes[p] === 0x65 && bytes[p + 1] === 0x73 && bytes[p + 2] === 0x64 && bytes[p + 3] === 0x73) {
+          asc = extractAscFromEsDescriptor(bytes.subarray(p + 8, entry.end));
+        }
+      }
+      if (!asc || asc.byteLength < 2) continue;
+      const objectType = asc[0] >> 3;
+      const freqIdx = ((asc[0] & 7) << 1) | (asc[1] >> 7);
+      const channels = (asc[1] >> 3) & 15;
+      if (objectType < 1 || objectType > 4 || freqIdx > 12 || channels < 1 || channels > 7) continue;
+
+      const fixedSize = view.getUint32(t.stsz.start + 4);
+      const sampleCount = view.getUint32(t.stsz.start + 8);
+      const chunkCount = view.getUint32(offsets.start + 4);
+      const runCount = view.getUint32(t.stsc.start + 4);
+      const parts = [];
+      let sample = 0;
+      let run = 0;
+      for (let c = 0; c < chunkCount && sample < sampleCount; c++) {
+        while (run + 1 < runCount && view.getUint32(t.stsc.start + 8 + (run + 1) * 12) <= c + 1) run++;
+        const perChunk = view.getUint32(t.stsc.start + 8 + run * 12 + 4);
+        let pos = t.stco ? view.getUint32(offsets.start + 8 + c * 4) : Number(view.getBigUint64(offsets.start + 8 + c * 8));
+        for (let i = 0; i < perChunk && sample < sampleCount; i++, sample++) {
+          const size = fixedSize || view.getUint32(t.stsz.start + 12 + sample * 4);
+          const len = size + 7;
+          if (pos + size > bytes.length || len > 8191) return null;
+          parts.push(
+            new Uint8Array([
+              0xff,
+              0xf1,
+              ((objectType - 1) << 6) | (freqIdx << 2) | (channels >> 2),
+              ((channels & 3) << 6) | (len >> 11),
+              (len >> 3) & 0xff,
+              ((len & 7) << 5) | 0x1f,
+              0xfc,
+            ]),
+            bytes.subarray(pos, pos + size)
+          );
+          pos += size;
+        }
+      }
+      if (parts.length) return concatBytes(parts);
+    }
+    return null;
+  }
+
+  /** decodeAudioData が失敗したら AAC を抜き出して再挑戦する。それも無理なら元のエラーを投げる */
+  async function decodeAudioFile(ctx, arrayBuffer) {
+    try {
+      return await ctx.decodeAudioData(arrayBuffer.slice(0));
+    } catch (err) {
+      let adts = null;
+      try {
+        adts = extractAacAsAdts(arrayBuffer);
+      } catch (_) {
+        // 壊れたファイル。元のエラーを返す
+      }
+      if (!adts) throw err;
+      return ctx.decodeAudioData(adts.buffer);
+    }
+  }
+
   function isSafariWebKit() {
     if (typeof navigator === 'undefined') return false;
     const ua = navigator.userAgent || '';
@@ -1875,12 +1984,13 @@
           stats.maxErrSec = Math.max(stats.maxErrSec, +Math.abs(video.currentTime - target).toFixed(3));
         }
         if (logFn && (timedOut || ms >= 100) && (!stats || stats.slow <= 10)) {
-          logFn('seek', timedOut ? 'seek timeout (400ms)' : 'slow seek', { target: +target.toFixed(3), cur: +video.currentTime.toFixed(3), readyState: video.readyState, ms });
+          logFn('seek', timedOut ? 'seek timeout' : 'slow seek', { target: +target.toFixed(3), cur: +video.currentTime.toFixed(3), readyState: video.readyState, ms });
         }
         resolve();
       };
       const onSeeked = () => finish(false);
-      const timer = setTimeout(() => finish(true), 400);
+      // 400ms では遅い端末の 1080p シークが間に合わず、前の絵が残って固まって見えた
+      const timer = setTimeout(() => finish(true), 1500);
       video.addEventListener('seeked', onSeeked, { once: true });
       try {
         video.currentTime = target;
@@ -2037,7 +2147,7 @@
           audioContext ||
           new (root.OfflineAudioContext || root.webkitOfflineAudioContext)(2, 1, audioSampleRate);
         videoAudioBuffer = await withTimeout(
-          decodeTarget.decodeAudioData(ab.slice(0)),
+          decodeAudioFile(decodeTarget, ab),
           10000,
           'AUDIO_DECODE_TIMEOUT'
         );
@@ -2151,7 +2261,7 @@
         const onLoaded = () => done('loadeddata');
         const onCanPlay = () => done('canplay');
         const onErr = () => done('error');
-        const timer = setTimeout(() => done('timeout-4000ms'), 4000);
+        const timer = setTimeout(() => done('timeout-10000ms'), 10000);
         seekVideo.addEventListener('loadeddata', onLoaded, { once: true });
         seekVideo.addEventListener('canplay', onCanPlay, { once: true });
         seekVideo.addEventListener('error', onErr, { once: true });
@@ -2162,6 +2272,9 @@
         }
       });
     }
+
+    // 読めないまま続けると、動画パートが固まったファイルが「完了」してしまう
+    if (hasVideo && (seekVideo.error || !seekVideo.videoWidth)) throw new Error('SOURCE_VIDEO_UNREADABLE');
 
     // 5. VideoEncoder で全フレームをオフライン描画＆エンコード（ストール検知＆ソフトウェア自動リトライ付き）
     const frameDurationUs = Math.round(1_000_000 / fps);
@@ -2373,6 +2486,7 @@
             const vf = f - (introFrames + sortFrames + sweepFrames + fadeFrames);
             const targetTime = videoStartTime + vf * dt;
             await seekVideoElement(seekVideo, targetTime, log, seekStats);
+            if (seekVideo.error) throw new Error('SOURCE_VIDEO_UNREADABLE');
             drawSourceToContext(ctx, seekVideo, seekVideo.videoWidth, seekVideo.videoHeight, width, height, imageFit);
             if (probeCtx && vf % probeEvery === 0) {
               probeCtx.drawImage(canvas, 0, 0, 32, 18);
@@ -2646,6 +2760,8 @@
     packAudioSamples,
     calcTargetVideoBitrate,
     maxDroppedRun,
+    extractAacAsAdts,
+    decodeAudioFile,
   };
 
   if (typeof module !== 'undefined' && module.exports) {

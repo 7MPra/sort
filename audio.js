@@ -175,7 +175,7 @@
     async loadAudioFile(file) {
       const ctx = this.ensureContext();
       const arrayBuffer = await file.arrayBuffer();
-      const decoded = await ctx.decodeAudioData(arrayBuffer);
+      const decoded = await root.VideoExporter.decodeAudioFile(ctx, arrayBuffer);
       this.buffer = decoded;
       this.fileName = file.name;
       this.trimStart = 0;
