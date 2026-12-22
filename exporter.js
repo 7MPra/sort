@@ -210,7 +210,9 @@
   }
 
   function convertAnnexBChunksToAvcc(videoChunks, existingAvcC) {
-    let avcC = existingAvcC && existingAvcC.byteLength > 0 ? existingAvcC : null;
+    // description があれば必ず AVCC。長さ 256〜511 の接頭辞 00 00 01 xx は Annex B 開始コードと同じ並びなので、中身で判定すると壊す
+    if (existingAvcC && existingAvcC.byteLength > 0) return { videoChunks, avcC: existingAvcC };
+    let avcC = null;
     let sps = null;
     let pps = null;
     const converted = videoChunks.map((c) => {
@@ -914,6 +916,18 @@
     return await withTimeout(ctx.startRendering(), 20000, 'AUDIO_RENDER_TIMEOUT');
   }
 
+  /** 出力チャンクのタイムスタンプから、連続して欠落した最大フレーム数を返す（先頭・末尾の欠落も含む） */
+  function maxDroppedRun(chunks, totalFrames, fps) {
+    const idx = chunks.map((c) => Math.round((c.timestampUs * fps) / 1_000_000)).sort((a, b) => a - b);
+    let prev = -1;
+    let max = 0;
+    for (const i of [...idx, totalFrames]) {
+      max = Math.max(max, i - prev - 1);
+      prev = i;
+    }
+    return max;
+  }
+
   function isSafariWebKit() {
     if (typeof navigator === 'undefined') return false;
     const ua = navigator.userAgent || '';
@@ -1604,7 +1618,7 @@
       if (!aac) return null;
 
       // WebKit では High/Main Profile でエンコーダがストールする既知問題（Bug 324827/324943）があるため
-      // Constrained Baseline (42c0 / 42e0) + latencyMode:'realtime' を最優先する
+      // Constrained Baseline (42c0 / 42e0) を最優先する
       const h264Candidates = isSafariWebKit()
         ? [
             'avc1.42c02a', // Constrained Baseline L4.2
@@ -1626,6 +1640,9 @@
           ];
 
       for (const codec of h264Candidates) {
+        // WebKit の realtime はフレームを無言で捨て、書き出した動画が途中で固まる。
+        // quality は B フレームを出しうるが muxer は ctts 非対応なので、B フレームの無い Baseline 限定。
+        const latencyMode = isSafariWebKit() && codec.startsWith('avc1.42') ? 'quality' : 'realtime';
         const variants = [
           {
             codec,
@@ -1634,7 +1651,7 @@
             framerate: fps,
             bitrate,
             bitrateMode: 'variable',
-            latencyMode: 'realtime',
+            latencyMode,
             avc: { format: 'avc' },
           },
           {
@@ -1643,7 +1660,7 @@
             height,
             framerate: fps,
             bitrate,
-            latencyMode: 'realtime',
+            latencyMode,
             avc: { format: 'avc' },
           },
           {
@@ -2320,7 +2337,9 @@
         }
         if (encErr) throw encErr;
         if (chunks.length === 0) throw new Error('VIDEO_ENCODE_EMPTY');
-        return { videoChunks: chunks, videoDecoderDesc: decoderDesc };
+        const droppedRun = maxDroppedRun(chunks, totalFrames, fps);
+        log('video-enc', `pass[${passLabel}] frames`, { expected: totalFrames, got: chunks.length, droppedRun });
+        return { videoChunks: chunks, videoDecoderDesc: decoderDesc, droppedRun };
       } finally {
         if (videoEncoder.state !== 'closed') {
           try {
@@ -2336,7 +2355,18 @@
     let videoDecoderDesc = null;
     try {
       try {
-        const pass = await runVideoEncodePass(pipeline.videoConfig, 'primary');
+        let pass = await runVideoEncodePass(pipeline.videoConfig, 'primary');
+        // 0.1 秒以上の連続欠落は固まって見えるので 1 回だけ撮り直し、欠落の少ない方を使う
+        if (pass.droppedRun / fps >= 0.1) {
+          try {
+            report(0.18);
+            const again = await runVideoEncodePass(pipeline.videoConfig, 'redo-dropped');
+            if (again.droppedRun < pass.droppedRun) pass = again;
+          } catch (redoErr) {
+            if (redoErr && redoErr.message === 'EXPORT_ABORTED') throw redoErr;
+            log('video-enc', 'redo failed, keeping first pass', { err: String(redoErr) });
+          }
+        }
         videoChunks = pass.videoChunks;
         videoDecoderDesc = pass.videoDecoderDesc;
       } catch (firstErr) {
@@ -2353,6 +2383,10 @@
         }
         // ハードウェアエンコーダのランダムストール時、Constrained Baseline + software で自動リトライ
         const retryConfigs = [
+          // quality でストールする端末では、従来動いていた realtime に戻す
+          ...(pipeline.videoConfig.latencyMode === 'quality'
+            ? [{ ...pipeline.videoConfig, latencyMode: 'realtime' }]
+            : []),
           {
             codec: 'avc1.42c02a',
             width,
@@ -2479,6 +2513,7 @@
     stripAdtsHeaderIfPresent,
     packAudioSamples,
     calcTargetVideoBitrate,
+    maxDroppedRun,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
