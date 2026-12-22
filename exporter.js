@@ -800,6 +800,9 @@
 
     if (soundMode !== 'none' && volume > 0.001) {
       let lastScheduledTime = -1;
+      const squareVoices = [];
+      let nextSquareVoice = 0;
+
       for (const ev of sortAudioEvents) {
         const now = ev.time;
         if (now - lastScheduledTime < 0.012) continue;
@@ -840,17 +843,31 @@
           const freq = 130 * Math.pow(10, ratio);
           const dur = Math.max(0.03, Math.min(0.085, ev.stepDuration * 1.15));
 
-          const osc = ctx.createOscillator();
-          osc.type = 'square';
-          osc.frequency.setValueAtTime(freq, now);
+          // 数千個の OscillatorNode を張るとモバイル Chrome の OfflineAudioContext が 20 秒超ハングするため
+          // 最大 8 ボイスのプールを使い回す（最小間隔 12ms × 8 = 96ms > 最大長 85ms のため同一ボイスで重ならない）
+          let voice = squareVoices[nextSquareVoice];
+          if (!voice) {
+            const osc = ctx.createOscillator();
+            osc.type = 'square';
+            const gain = ctx.createGain();
+            gain.gain.setValueAtTime(0, 0);
+            osc.connect(gain);
+            gain.connect(masterGain);
+            voice = { osc, gain, firstStart: now, lastEnd: now + dur };
+            squareVoices[nextSquareVoice] = voice;
+          }
+          voice.osc.frequency.setValueAtTime(freq, now);
+          voice.gain.gain.setValueAtTime(0.16, now);
+          voice.gain.gain.setValueAtTime(0, now + dur);
+          voice.lastEnd = now + dur;
+          nextSquareVoice = (nextSquareVoice + 1) % 8;
+        }
+      }
 
-          const gain = ctx.createGain();
-          gain.gain.setValueAtTime(0.16, now);
-
-          osc.connect(gain);
-          gain.connect(masterGain);
-          osc.start(now);
-          osc.stop(now + dur);
+      for (const voice of squareVoices) {
+        if (voice) {
+          voice.osc.start(voice.firstStart);
+          voice.osc.stop(voice.lastEnd);
         }
       }
 
@@ -2000,7 +2017,7 @@
     return new Promise((resolve) => {
       const target = Math.max(0, Math.min(Math.max(0, (video.duration || 0) - 0.005), timeSec));
       if (Math.abs(video.currentTime - target) < 0.002 && video.readyState >= 2) {
-        resolve();
+        resolve(false);
         return;
       }
       const t0 = performance.now();
@@ -2021,7 +2038,7 @@
         if (logFn && (timedOut || ms >= 100) && (!stats || stats.slow <= 10)) {
           logFn('seek', timedOut ? 'seek timeout' : 'slow seek', { target: +target.toFixed(3), cur: +video.currentTime.toFixed(3), readyState: video.readyState, ms });
         }
-        resolve();
+        resolve(timedOut);
       };
       const onSeeked = () => finish(false);
       // 400ms では遅い端末の 1080p シークが間に合わず、前の絵が残って固まって見えた
@@ -2258,20 +2275,30 @@
     report(0.18);
 
     // 4. 動画素材フレーム抽出用の一時 <video>（タイムアウト付きでロード待ちハングを防ぐ）
-    let seekVideo = null;
-    if (hasVideo) {
+    const closeSeekVideo = (v) => {
+      if (!v) return;
+      try {
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
+      } catch (_) {
+        // ignore
+      }
+    };
+
+    const openSeekVideo = async (label = 'load start') => {
       const tSeekLoad = performance.now();
-      log('seek-video', 'load start');
-      seekVideo = document.createElement('video');
-      seekVideo.muted = true;
-      seekVideo.playsInline = true;
-      seekVideo.setAttribute('playsinline', '');
-      seekVideo.setAttribute('webkit-playsinline', '');
-      seekVideo.preload = 'auto';
-      seekVideo.src = sourceVideoUrl;
+      log('seek-video', label);
+      const v = document.createElement('video');
+      v.muted = true;
+      v.playsInline = true;
+      v.setAttribute('playsinline', '');
+      v.setAttribute('webkit-playsinline', '');
+      v.preload = 'auto';
+      v.src = sourceVideoUrl;
       await new Promise((resolve) => {
-        if (seekVideo.readyState >= 2) {
-          log('seek-video', 'already ready', { readyState: seekVideo.readyState });
+        if (v.readyState >= 2) {
+          log('seek-video', 'already ready', { readyState: v.readyState });
           resolve();
           return;
         }
@@ -2280,15 +2307,15 @@
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          seekVideo.removeEventListener('loadeddata', onLoaded);
-          seekVideo.removeEventListener('canplay', onCanPlay);
-          seekVideo.removeEventListener('error', onErr);
-          const ok = seekVideo.readyState >= 2 && seekVideo.videoWidth > 0;
+          v.removeEventListener('loadeddata', onLoaded);
+          v.removeEventListener('canplay', onCanPlay);
+          v.removeEventListener('error', onErr);
+          const ok = v.readyState >= 2 && v.videoWidth > 0;
           log(ok ? 'seek-video' : 'issue', ok ? 'load settled' : 'source-video-not-ready', {
             reason,
-            readyState: seekVideo.readyState,
-            dur: +(seekVideo.duration || 0).toFixed(2),
-            size: `${seekVideo.videoWidth}x${seekVideo.videoHeight}`,
+            readyState: v.readyState,
+            dur: +(v.duration || 0).toFixed(2),
+            size: `${v.videoWidth}x${v.videoHeight}`,
             ms: Math.round(performance.now() - tSeekLoad),
           });
           resolve();
@@ -2297,19 +2324,63 @@
         const onCanPlay = () => done('canplay');
         const onErr = () => done('error');
         const timer = setTimeout(() => done('timeout-10000ms'), 10000);
-        seekVideo.addEventListener('loadeddata', onLoaded, { once: true });
-        seekVideo.addEventListener('canplay', onCanPlay, { once: true });
-        seekVideo.addEventListener('error', onErr, { once: true });
+        v.addEventListener('loadeddata', onLoaded, { once: true });
+        v.addEventListener('canplay', onCanPlay, { once: true });
+        v.addEventListener('error', onErr, { once: true });
         try {
-          seekVideo.load();
+          v.load();
         } catch (e) {
           done('load-throw:' + String(e));
         }
       });
+      return v;
+    };
+
+    const waitForVisibleTab = async (frameIdx) => {
+      if (typeof document === 'undefined' || !document.hidden) return false;
+      log('seek-video', 'paused while hidden on Safari', { f: frameIdx });
+      while (typeof document !== 'undefined' && document.hidden) {
+        checkAbort();
+        await new Promise((resolve) => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            document.removeEventListener('visibilitychange', done);
+            resolve();
+          };
+          const timer = setTimeout(done, 250);
+          document.addEventListener('visibilitychange', done, { once: true });
+        });
+      }
+      log('seek-video', 'resumed after hidden on Safari', { f: frameIdx });
+      return true;
+    };
+
+    let seekVideo = null;
+    let wasHiddenSinceSeekLoad = false;
+    const onSeekVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        wasHiddenSinceSeekLoad = true;
+      }
+    };
+    if (hasVideo) {
+      seekVideo = await openSeekVideo('load start');
+      if (typeof document !== 'undefined') {
+        if (document.hidden) wasHiddenSinceSeekLoad = true;
+        document.addEventListener('visibilitychange', onSeekVisibilityChange);
+      }
     }
 
     // 読めないまま続けると、動画パートが固まったファイルが「完了」してしまう
-    if (hasVideo && (seekVideo.error || !seekVideo.videoWidth)) throw new Error('SOURCE_VIDEO_UNREADABLE');
+    if (hasVideo && (seekVideo.error || !seekVideo.videoWidth)) {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onSeekVisibilityChange);
+      }
+      closeSeekVideo(seekVideo);
+      throw new Error('SOURCE_VIDEO_UNREADABLE');
+    }
 
     // 5. VideoEncoder で全フレームをオフライン描画＆エンコード（ストール検知＆ソフトウェア自動リトライ付き）
     const frameDurationUs = Math.round(1_000_000 / fps);
@@ -2386,6 +2457,8 @@
       let prevProbe = '';
       let sameRun = 0;
       let maxSameRun = 0;
+      let seekReloads = 0;
+      const safariVideoGuard = hasVideo && isSafariWebKit();
       log('video-enc', `pass[${passLabel}] configured`);
 
       const arr = initialArray.slice();
@@ -2520,7 +2593,35 @@
             curPhaseName = 'video';
             const vf = f - (introFrames + sortFrames + sweepFrames + fadeFrames);
             const targetTime = videoStartTime + vf * dt;
-            await seekVideoElement(seekVideo, targetTime, log, seekStats);
+            // iOS WebKit は裏タブ中に <video> のハードウェアデコーダを破棄し、復帰後も同じ絵を返し続けるため
+            // Safari では可視状態まで待ってから <video> を作り直してシークする
+            if (safariVideoGuard) {
+              if (typeof document !== 'undefined' && document.hidden) {
+                await waitForVisibleTab(f);
+                wasHiddenSinceSeekLoad = true;
+                lastOutputAt = performance.now();
+              }
+              if (wasHiddenSinceSeekLoad) {
+                wasHiddenSinceSeekLoad = false;
+                const fresh = await openSeekVideo('reload after hidden');
+                if (fresh && fresh.videoWidth > 0 && !fresh.error) {
+                  closeSeekVideo(seekVideo);
+                  seekVideo = fresh;
+                }
+                lastOutputAt = performance.now();
+              }
+            }
+            const timedOut = await seekVideoElement(seekVideo, targetTime, log, seekStats);
+            if (timedOut && seekReloads < 3 && (typeof document === 'undefined' || !document.hidden)) {
+              seekReloads++;
+              const fresh = await openSeekVideo('reload after seek-timeout');
+              if (fresh && fresh.videoWidth > 0 && !fresh.error) {
+                closeSeekVideo(seekVideo);
+                seekVideo = fresh;
+                await seekVideoElement(seekVideo, targetTime, log, seekStats);
+              }
+              lastOutputAt = performance.now();
+            }
             if (seekVideo.error) throw new Error('SOURCE_VIDEO_UNREADABLE');
             drawSourceToContext(ctx, seekVideo, seekVideo.videoWidth, seekVideo.videoHeight, width, height, imageFit);
             if (probeCtx && vf % probeEvery === 0) {
@@ -2704,15 +2805,10 @@
         videoDecoderDesc = recovered.videoDecoderDesc;
       }
     } finally {
-      if (seekVideo) {
-        try {
-          seekVideo.pause();
-          seekVideo.removeAttribute('src');
-          seekVideo.load();
-        } catch (_) {
-          // ignore
-        }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onSeekVisibilityChange);
       }
+      closeSeekVideo(seekVideo);
     }
 
     checkAbort();

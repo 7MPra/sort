@@ -1180,7 +1180,7 @@
           return;
         }
         const idleMs = Math.round(performance.now() - lastLogAt);
-        if (idleMs >= 2000) {
+        if (idleMs >= 2000 && !document.hidden) {
           status = 'stalled';
           log('issue', 'stall', {
             idleMs,
@@ -1677,6 +1677,7 @@
 
       state.mediaRecorder = recorder;
       state.completeRecorder = completeRecorder;
+      state.recordingStartTime = performance.now();
       render();
       // iOS Safari の video/mp4 は timeslice 分割でチャンク破損・ノイズ化することがあるため一括書き出し
       if (safari) {
@@ -2039,19 +2040,48 @@
     return { type: file.type, ext: (file.name.match(/\.(\w{1,8})$/) || [])[1] || '', size: file.size };
   }
 
+  // iOS「ファイル」アプリ等では MIME type が空文字になることがあるため拡張子からも判定する
+  function inferMediaKind(file) {
+    if (!file) return null;
+    const type = file.type || '';
+    if (type.startsWith('video/')) return 'video';
+    if (type.startsWith('image/')) return 'image';
+    if (!type || type === 'application/octet-stream') {
+      const ext = ((file.name || '').match(/\.(\w{1,8})$/) || [])[1] || '';
+      if (/^(mp4|mov|m4v|webm|ogv)$/i.test(ext)) return 'video';
+      if (/^(png|jpe?g|webp|gif|bmp|avif|svg|heic|heif)$/i.test(ext)) return 'image';
+    }
+    return null;
+  }
+
+  function isHeicFile(file) {
+    if (!file) return false;
+    return /image\/hei[cf]/i.test(file.type || '') || /\.(heic|heif)$/i.test(file.name || '');
+  }
+
+  function alertImageLoadFailed(file) {
+    if (isHeicFile(file)) {
+      alert('このブラウザではHEIC/HEIF画像を直接読み込めません。JPEGまたはPNGで選択してください。');
+    } else {
+      alert('画像を読み込めませんでした。');
+    }
+  }
+
   function loadMediaFile(file) {
     if (!file) return;
-    if (file.type.startsWith('video/')) {
+    const kind = inferMediaKind(file);
+    if (kind === 'video') {
       loadVideoFile(file);
-    } else if (file.type.startsWith('image/')) {
+    } else if (kind === 'image') {
       loadImageFile(file);
     } else {
       exportLogger.issue('unsupported-file', fileInfo(file));
+      alert('対応していないファイル形式です。画像または動画ファイルを選択してください。');
     }
   }
 
   function loadImageFile(file) {
-    if (!file || !file.type.startsWith('image/')) return;
+    if (inferMediaKind(file) !== 'image') return;
     stopPlayback();
     const url = URL.createObjectURL(file);
     const img = new Image();
@@ -2071,13 +2101,13 @@
     img.onerror = () => {
       URL.revokeObjectURL(url);
       exportLogger.issue('image-load-failed', fileInfo(file));
-      alert('画像を読み込めませんでした。');
+      alertImageLoadFailed(file);
     };
     img.src = url;
   }
 
   async function loadVideoFile(file) {
-    if (!file || !file.type.startsWith('video/')) return;
+    if (inferMediaKind(file) !== 'video') return;
     stopPlayback();
     imageFileName.textContent = `${file.name} を読み込み中`;
 
@@ -2326,15 +2356,19 @@
 
   function loadAfterMediaFile(file) {
     if (!file) return;
-    if (file.type.startsWith('video/')) {
+    const kind = inferMediaKind(file);
+    if (kind === 'video') {
       loadAfterVideoFile(file);
-    } else if (file.type.startsWith('image/')) {
+    } else if (kind === 'image') {
       loadAfterImageFile(file);
+    } else {
+      exportLogger.issue('unsupported-file', fileInfo(file));
+      alert('対応していないファイル形式です。画像または動画ファイルを選択してください。');
     }
   }
 
   function loadAfterImageFile(file) {
-    if (!file || !file.type.startsWith('image/')) return;
+    if (inferMediaKind(file) !== 'image') return;
     stopPlayback();
     const url = URL.createObjectURL(file);
     const img = new Image();
@@ -2351,13 +2385,13 @@
     img.onerror = () => {
       URL.revokeObjectURL(url);
       exportLogger.issue('image-load-failed', fileInfo(file));
-      alert('画像を読み込めませんでした。');
+      alertImageLoadFailed(file);
     };
     img.src = url;
   }
 
   async function loadAfterVideoFile(file) {
-    if (!file || !file.type.startsWith('video/')) return;
+    if (inferMediaKind(file) !== 'video') return;
     stopPlayback();
     afterMediaFileName.textContent = `${file.name} を読み込み中`;
 
@@ -2664,9 +2698,9 @@
       canvasDropOverlay.classList.add('hidden');
       const files = Array.from(e.dataTransfer.files || []);
       for (const f of files) {
-        if (f.type.startsWith('image/') || f.type.startsWith('video/')) {
+        if (inferMediaKind(f)) {
           loadMediaFile(f);
-        } else if (f.type.startsWith('audio/')) {
+        } else if ((f.type || '').startsWith('audio/') || /\.(mp3|wav|ogg|m4a|aac|flac|opus)$/i.test(f.name || '')) {
           loadAudioFile(f);
         }
       }
