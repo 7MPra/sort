@@ -420,6 +420,9 @@
     if (!state.isPlaying) return;
 
     const rawDt = (now - state.lastFrameTime) / 1000;
+    if (state.isRecording && rawDt >= 0.5) {
+      exportLogger.log('issue', 'mr-render-gap', { sec: +rawDt.toFixed(2), phase: state.phase, vis: document.visibilityState });
+    }
     state.lastFrameTime = now;
     // タブ切り替え等のスパイクを抑える
     const dt = Math.min(Math.max(rawDt, 0), 0.1);
@@ -1007,6 +1010,9 @@
     let crumbs = []; // 書き出し前の操作履歴
     let issueReports = 0;
 
+    // ページを開いた時刻。デプロイ前から開いたままの古いコードのログを見分けるため
+    const pageAt = new Date(performance.timeOrigin).toISOString().slice(0, 19);
+
     const makeSessionId = () =>
       `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 
@@ -1033,6 +1039,7 @@
         safari: isSafariWebKit(),
         ua: navigator.userAgent || '',
         config: configSnapshot,
+        pageAt,
         seq: uploadSeq,
         uploadFails,
         lastUploadErr,
@@ -1214,6 +1221,7 @@
           status: 'issue',
           safari: isSafariWebKit(),
           issues: [code],
+          pageAt,
           lines: [...crumbs, `[issue] ${code} ${safeSerialize(data)}`],
         }),
       }).catch(() => {});
@@ -2084,6 +2092,12 @@
     video.src = url;
 
     let initialized = false;
+    // iOS で何も読み込まれないまま止まることがあり、選び直すと直る。一度だけ自動で読み直す
+    setTimeout(() => {
+      if (initialized || video.error || video.readyState > 0) return;
+      exportLogger.trace('video load retry', fileInfo(file));
+      video.load();
+    }, 6000);
     setTimeout(() => {
       if (!initialized && !video.error) exportLogger.issue('video-load-slow', { ...fileInfo(file), readyState: video.readyState, size: `${video.videoWidth}x${video.videoHeight}` });
     }, 15000);
@@ -2358,6 +2372,12 @@
     video.src = url;
 
     let initialized = false;
+    // iOS で何も読み込まれないまま止まることがあり、選び直すと直る。一度だけ自動で読み直す
+    setTimeout(() => {
+      if (initialized || video.error || video.readyState > 0) return;
+      exportLogger.trace('video load retry', fileInfo(file));
+      video.load();
+    }, 6000);
     setTimeout(() => {
       if (!initialized && !video.error) exportLogger.issue('video-load-slow', { ...fileInfo(file), readyState: video.readyState, size: `${video.videoWidth}x${video.videoHeight}` });
     }, 15000);

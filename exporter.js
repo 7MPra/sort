@@ -972,7 +972,7 @@
       for (const c of target) {
         if (isStale() || performance.now() - t0 > 30000) break;
         while (!decErr && decoder.decodeQueueSize > 8 && performance.now() - t0 <= 30000) {
-          await new Promise((r) => setTimeout(r, 4));
+          await wait(4);
         }
         if (decErr) break;
         decoder.decode(new EncodedVideoChunk({ type: c.isKeyframe ? 'key' : 'delta', timestamp: c.timestampUs, duration: c.durationUs, data: c.data }));
@@ -1115,6 +1115,35 @@
     }
   }
 
+  /**
+   * 4.2 を超えるサイズ・fps に必要な H.264 レベル（16 進 2 桁）。4.2 に収まるなら null。
+   * iOS は超過していても isConfigSupported で true を返し、エンコード時に初めて失敗する。
+   */
+  function h264LevelAbove42(width, height, fps) {
+    const mbs = Math.ceil(width / 16) * Math.ceil(height / 16);
+    const rate = mbs * fps;
+    if (mbs <= 8704 && rate <= 522240) return null;
+    if (mbs <= 22080 && rate <= 589824) return '32'; // 5.0
+    if (mbs <= 36864 && rate <= 983040) return '33'; // 5.1
+    return '34'; // 5.2
+  }
+
+  /** 裏のタブでは setTimeout が 1 秒間隔に絞られるため、対象外の MessageChannel で次のタスクへ譲る */
+  function wait(ms) {
+    return new Promise((resolve) => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        setTimeout(resolve, ms);
+        return;
+      }
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => {
+        ch.port1.close();
+        resolve();
+      };
+      ch.port2.postMessage(0);
+    });
+  }
+
   function isSafariWebKit() {
     if (typeof navigator === 'undefined') return false;
     const ua = navigator.userAgent || '';
@@ -1152,6 +1181,7 @@
    * setTimeout(40ms) と競合させる UI イールド。
    */
   function yieldToUI() {
+    if (typeof document !== 'undefined' && document.hidden) return wait(0);
     return new Promise((resolve) => {
       let settled = false;
       const done = () => {
@@ -1825,6 +1855,11 @@
             'avc1.4d001f', // Main L3.1
             'avc1.42001f', // Baseline L3.1
           ];
+      const bigLevel = h264LevelAbove42(width, height, fps);
+      if (bigLevel) {
+        const profiles = isSafariWebKit() ? ['42c0', '42e0', '4d00', '6400'] : ['6400', '4d00', '42e0'];
+        h264Candidates.unshift(...profiles.map((p) => `avc1.${p}${bigLevel}`));
+      }
 
       for (const codec of h264Candidates) {
         // WebKit の realtime はフレームを無言で捨て、書き出した動画が途中で固まる。
@@ -2609,23 +2644,20 @@
         log('video-enc', 'primary pass failed', { err: String(firstErr) });
         if (firstErr && firstErr.message === 'EXPORT_ABORTED') throw firstErr;
         log('issue', 'encoder-failed', { err: String(firstErr) });
-        const isStall =
-          firstErr &&
-          (firstErr.message === 'ENCODER_STALLED' ||
-            firstErr.message === 'VIDEO_FLUSH_TIMEOUT' ||
-            firstErr.message === 'VIDEO_ENCODER_CLOSED' ||
-            firstErr.message === 'VIDEO_ENCODE_EMPTY');
-        if (!isStall || pipeline.container !== 'mp4') {
+        if ((firstErr && firstErr.message === 'SOURCE_VIDEO_UNREADABLE') || pipeline.container !== 'mp4') {
           throw firstErr;
         }
         // ハードウェアエンコーダのランダムストール時、Constrained Baseline + software で自動リトライ
+        const retryLevel = h264LevelAbove42(width, height, fps) || '2a';
         const retryConfigs = [
           // quality でストールする端末では、従来動いていた realtime に戻す
           ...(pipeline.videoConfig.latencyMode === 'quality'
             ? [{ ...pipeline.videoConfig, latencyMode: 'realtime' }]
             : []),
+          // Baseline で失敗するサイズ向け。realtime なので B フレームは出ない
+          { ...pipeline.videoConfig, codec: `avc1.6400${retryLevel}`, latencyMode: 'realtime' },
           {
-            codec: 'avc1.42c02a',
+            codec: `avc1.42c0${retryLevel}`,
             width,
             height,
             framerate: fps,
@@ -2661,7 +2693,7 @@
             break;
           } catch (retryErr) {
             log('video-enc', `retry[${ri}] failed`, { err: String(retryErr) });
-            if (retryErr && retryErr.message === 'EXPORT_ABORTED') throw retryErr;
+            if (retryErr && (retryErr.message === 'EXPORT_ABORTED' || retryErr.message === 'SOURCE_VIDEO_UNREADABLE')) throw retryErr;
           }
         }
         if (!recovered) throw firstErr;
@@ -2760,6 +2792,7 @@
     packAudioSamples,
     calcTargetVideoBitrate,
     maxDroppedRun,
+    h264LevelAbove42,
     extractAacAsAdts,
     decodeAudioFile,
   };

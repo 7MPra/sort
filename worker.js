@@ -50,6 +50,7 @@ export default {
           ? body.issues.slice(0, 12).map((s) => String(s).replace(/[^a-z0-9-]/gi, '').slice(0, 32))
           : [];
         record.issues = issues;
+        record.pageAt = typeof body.pageAt === 'string' ? body.pageAt.replace(/[^\dT:-]/g, '').slice(0, 19) : '';
 
         const lastLine = lines.length > 0 ? lines[lines.length - 1] : '';
         const key = `log:${startedAt}:${sessionId}`;
@@ -78,6 +79,7 @@ export default {
               // metadata は 1024 バイト上限で、超えると put ごと失敗する
               lastLine: lastLine.slice(0, 100),
               issues: issues.join(',').slice(0, 200),
+              pageAt: record.pageAt,
               seq: Number(body.seq) || 0,
               uploadFails: Number(body.uploadFails) || 0,
               lastUploadErr: typeof body.lastUploadErr === 'string' ? body.lastUploadErr.slice(0, 40) : '',
