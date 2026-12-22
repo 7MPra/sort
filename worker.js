@@ -46,6 +46,11 @@ export default {
           lines,
         };
 
+        const issues = Array.isArray(body.issues)
+          ? body.issues.slice(0, 12).map((s) => String(s).replace(/[^a-z0-9-]/gi, '').slice(0, 32))
+          : [];
+        record.issues = issues;
+
         const lastLine = lines.length > 0 ? lines[lines.length - 1] : '';
         const key = `log:${startedAt}:${sessionId}`;
 
@@ -54,6 +59,7 @@ export default {
             event: 'export_log',
             sessionId,
             status,
+            issues,
             safari: record.safari,
             ua: record.ua,
             lineCount: lines.length,
@@ -69,10 +75,12 @@ export default {
               safari: record.safari,
               updatedAt: nowIso,
               lineCount: lines.length,
-              lastLine: lastLine.slice(0, 180),
+              // metadata は 1024 バイト上限で、超えると put ごと失敗する
+              lastLine: lastLine.slice(0, 100),
+              issues: issues.join(',').slice(0, 200),
               seq: Number(body.seq) || 0,
               uploadFails: Number(body.uploadFails) || 0,
-              lastUploadErr: typeof body.lastUploadErr === 'string' ? body.lastUploadErr.slice(0, 80) : '',
+              lastUploadErr: typeof body.lastUploadErr === 'string' ? body.lastUploadErr.slice(0, 40) : '',
               ua: record.ua.slice(0, 120),
             },
           });

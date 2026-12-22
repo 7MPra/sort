@@ -928,6 +928,84 @@
     return max;
   }
 
+  /**
+   * 完成品の検査。全サンプルの AVCC 構造を確認し、先頭 maxFrames 枚を実際にデコードする。
+   * problems に問題コードを返す（空なら正常）。
+   */
+  async function verifyVideo({ chunks, description, codec, width, height, fps, isStale }) {
+    const t0 = performance.now();
+    const problems = [];
+    let badSamples = 0;
+    if (description) {
+      for (const { data } of chunks) {
+        const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        let p = 0;
+        while (p + 4 <= data.byteLength) p += 4 + view.getUint32(p);
+        if (p !== data.byteLength || p === 0) badSamples++;
+      }
+    }
+    if (badSamples) problems.push('bad-samples');
+    const res = { problems, samples: chunks.length, badSamples };
+    if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') return { ...res, decode: 'no-decoder' };
+
+    // shortcut: 長い動画は先頭 1800 枚（60fps で 30 秒）だけデコードする。後半だけ壊れる例が出たら広げる
+    const target = chunks.slice(0, 1800);
+    const config = { codec, codedWidth: width, codedHeight: height, ...(description ? { description } : {}) };
+    let decoded = 0;
+    let wrongSize = 0;
+    let decErr = null;
+    let decoder = null;
+    try {
+      const sup = await withTimeout(VideoDecoder.isConfigSupported(config), 3000, 'VERIFY_SUPPORT_TIMEOUT');
+      if (!sup || !sup.supported) return { ...res, decode: 'unsupported' };
+      decoder = new VideoDecoder({
+        output: (f) => {
+          decoded++;
+          if (f.displayWidth !== width || f.displayHeight !== height) wrongSize++;
+          f.close();
+        },
+        error: (err) => {
+          decErr = err;
+        },
+      });
+      decoder.configure(config);
+      for (const c of target) {
+        if (isStale() || performance.now() - t0 > 30000) break;
+        while (!decErr && decoder.decodeQueueSize > 8 && performance.now() - t0 <= 30000) {
+          await new Promise((r) => setTimeout(r, 4));
+        }
+        if (decErr) break;
+        decoder.decode(new EncodedVideoChunk({ type: c.isKeyframe ? 'key' : 'delta', timestamp: c.timestampUs, duration: c.durationUs, data: c.data }));
+      }
+      if (!decErr) await withTimeout(decoder.flush(), 10000, 'VERIFY_FLUSH_TIMEOUT');
+    } catch (err) {
+      decErr = decErr || err;
+    } finally {
+      if (decoder && decoder.state !== 'closed') decoder.close();
+    }
+    const ms = Math.round(performance.now() - t0);
+    if (decErr) problems.push(/TIMEOUT/.test(String(decErr)) ? 'verify-timeout' : 'decode-error');
+    else if (ms > 30000) problems.push('verify-timeout');
+    else if (decoded < target.length) problems.push('decode-missing');
+    if (wrongSize) problems.push('decode-wrong-size');
+    return { ...res, tested: target.length, decoded, wrongSize, err: decErr ? String(decErr) : '', ms };
+  }
+
+  /** 間引いて最大振幅を見る。書き出し音声が無音になっていないかの確認用 */
+  function audioPeak(buffer) {
+    let peak = 0;
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      const d = buffer.getChannelData(ch);
+      const step = Math.max(1, Math.floor(d.length / 200000));
+      for (let i = 0; i < d.length; i += step) {
+        if (!Number.isFinite(d[i])) return NaN;
+        const v = Math.abs(d[i]);
+        if (v > peak) peak = v;
+      }
+    }
+    return peak;
+  }
+
   function isSafariWebKit() {
     if (typeof navigator === 'undefined') return false;
     const ua = navigator.userAgent || '';
@@ -1774,7 +1852,7 @@
     return await tryWebm();
   }
 
-  function seekVideoElement(video, timeSec, logFn = null) {
+  function seekVideoElement(video, timeSec, logFn = null, stats = null) {
     return new Promise((resolve) => {
       const target = Math.max(0, Math.min(Math.max(0, (video.duration || 0) - 0.005), timeSec));
       if (Math.abs(video.currentTime - target) < 0.002 && video.readyState >= 2) {
@@ -1789,7 +1867,14 @@
         video.removeEventListener('seeked', onSeeked);
         clearTimeout(timer);
         const ms = Math.round(performance.now() - t0);
-        if (logFn && (timedOut || ms >= 100)) {
+        if (stats) {
+          stats.seeks++;
+          if (timedOut) stats.timeouts++;
+          if (ms >= 100) stats.slow++;
+          stats.maxMs = Math.max(stats.maxMs, ms);
+          stats.maxErrSec = Math.max(stats.maxErrSec, +Math.abs(video.currentTime - target).toFixed(3));
+        }
+        if (logFn && (timedOut || ms >= 100) && (!stats || stats.slow <= 10)) {
           logFn('seek', timedOut ? 'seek timeout (400ms)' : 'slow seek', { target: +target.toFixed(3), cur: +video.currentTime.toFixed(3), readyState: video.readyState, ms });
         }
         resolve();
@@ -1963,7 +2048,7 @@
           ms: Math.round(performance.now() - tDec),
         });
       } catch (e) {
-        log('video-audio', 'decode skipped/failed', { err: String(e) });
+        log('issue', 'video-audio-failed', { err: String(e) }); // 音声トラックの無い動画でも出る
         videoAudioBuffer = null;
       }
     }
@@ -2014,6 +2099,12 @@
       log
     );
     const expectAudio = (soundMode !== 'none' || Boolean(videoAudioBuffer)) && volume > 0.001;
+    const peak = renderedAudio ? audioPeak(renderedAudio) : 0;
+    const lastAudio = encodedAudio.chunks[encodedAudio.chunks.length - 1];
+    const audioSec = lastAudio ? (lastAudio.timestampUs + (lastAudio.durationUs || 0)) / 1_000_000 : 0;
+    log('audio-enc', 'summary', { peak: +peak.toFixed(4), audioSec: +audioSec.toFixed(2), videoSec: +totalDuration.toFixed(2) });
+    if (expectAudio && !(peak > 0.001)) log('issue', 'audio-silent', { peak: String(peak), soundMode });
+    if (lastAudio && Math.abs(audioSec - totalDuration) > 0.25) log('issue', 'audio-length-mismatch', { audioSec, videoSec: totalDuration });
     if (expectAudio && (!encodedAudio.supported || encodedAudio.chunks.length === 0)) {
       log('audio-enc', 'empty audio error', { expectAudio, supported: encodedAudio.supported, chunks: encodedAudio.chunks.length });
       throw new Error('AUDIO_ENCODE_EMPTY');
@@ -2047,7 +2138,8 @@
           seekVideo.removeEventListener('loadeddata', onLoaded);
           seekVideo.removeEventListener('canplay', onCanPlay);
           seekVideo.removeEventListener('error', onErr);
-          log('seek-video', 'load settled', {
+          const ok = seekVideo.readyState >= 2 && seekVideo.videoWidth > 0;
+          log(ok ? 'seek-video' : 'issue', ok ? 'load settled' : 'source-video-not-ready', {
             reason,
             readyState: seekVideo.readyState,
             dur: +(seekVideo.duration || 0).toFixed(2),
@@ -2133,6 +2225,19 @@
         },
       });
       videoEncoder.configure(videoConfig);
+
+      // 動画パートで同じ絵が続いていないかを 0.1 秒おきに縮小画像で見る（シークしても絵が更新されない不具合の検知用）
+      const seekStats = { seeks: 0, timeouts: 0, slow: 0, maxMs: 0, maxErrSec: 0 };
+      const probeEvery = Math.max(1, Math.round(fps / 10));
+      const probe = hasVideo ? document.createElement('canvas') : null;
+      if (probe) {
+        probe.width = 32;
+        probe.height = 18;
+      }
+      const probeCtx = probe ? probe.getContext('2d', { willReadFrequently: true }) : null;
+      let prevProbe = '';
+      let sameRun = 0;
+      let maxSameRun = 0;
       log('video-enc', `pass[${passLabel}] configured`);
 
       const arr = initialArray.slice();
@@ -2267,8 +2372,15 @@
             curPhaseName = 'video';
             const vf = f - (introFrames + sortFrames + sweepFrames + fadeFrames);
             const targetTime = videoStartTime + vf * dt;
-            await seekVideoElement(seekVideo, targetTime, log);
+            await seekVideoElement(seekVideo, targetTime, log, seekStats);
             drawSourceToContext(ctx, seekVideo, seekVideo.videoWidth, seekVideo.videoHeight, width, height, imageFit);
+            if (probeCtx && vf % probeEvery === 0) {
+              probeCtx.drawImage(canvas, 0, 0, 32, 18);
+              const cur = probeCtx.getImageData(0, 0, 32, 18).data.join();
+              sameRun = cur === prevProbe ? sameRun + 1 : 0;
+              maxSameRun = Math.max(maxSameRun, sameRun);
+              prevProbe = cur;
+            }
           } else if (hasVideo && seekVideo) {
             curPhaseName = 'outro-video';
             drawSourceToContext(ctx, seekVideo, seekVideo.videoWidth, seekVideo.videoHeight, width, height, imageFit);
@@ -2337,6 +2449,12 @@
         }
         if (encErr) throw encErr;
         if (chunks.length === 0) throw new Error('VIDEO_ENCODE_EMPTY');
+        if (hasVideo) {
+          const sameSec = +((maxSameRun * probeEvery) / fps).toFixed(2);
+          log('video-enc', 'source video summary', { ...seekStats, sameSec });
+          if (seekStats.timeouts) log('issue', 'seek-timeout', seekStats);
+          if (sameSec >= 0.5) log('issue', 'source-video-static', { sameSec }); // 元から静止している動画でも出る
+        }
         const droppedRun = maxDroppedRun(chunks, totalFrames, fps);
         log('video-enc', `pass[${passLabel}] frames`, { expected: totalFrames, got: chunks.length, droppedRun });
         return { videoChunks: chunks, videoDecoderDesc: decoderDesc, droppedRun };
@@ -2353,6 +2471,7 @@
 
     let videoChunks = [];
     let videoDecoderDesc = null;
+    let usedCodec = pipeline.videoConfig.codec;
     try {
       try {
         let pass = await runVideoEncodePass(pipeline.videoConfig, 'primary');
@@ -2369,9 +2488,13 @@
         }
         videoChunks = pass.videoChunks;
         videoDecoderDesc = pass.videoDecoderDesc;
+        if (pass.videoChunks.length < totalFrames) {
+          log('issue', 'frames-dropped', { expected: totalFrames, got: pass.videoChunks.length, droppedRun: pass.droppedRun });
+        }
       } catch (firstErr) {
         log('video-enc', 'primary pass failed', { err: String(firstErr) });
         if (firstErr && firstErr.message === 'EXPORT_ABORTED') throw firstErr;
+        log('issue', 'encoder-failed', { err: String(firstErr) });
         const isStall =
           firstErr &&
           (firstErr.message === 'ENCODER_STALLED' ||
@@ -2420,6 +2543,7 @@
             }
             report(0.18);
             recovered = await runVideoEncodePass(rcfg, `retry-${ri}`);
+            usedCodec = rcfg.codec;
             break;
           } catch (retryErr) {
             log('video-enc', `retry[${ri}] failed`, { err: String(retryErr) });
@@ -2428,6 +2552,9 @@
         }
         if (!recovered) throw firstErr;
         videoChunks = recovered.videoChunks;
+        if (videoChunks.length < totalFrames) {
+          log('issue', 'frames-dropped', { expected: totalFrames, got: videoChunks.length, droppedRun: recovered.droppedRun });
+        }
         videoDecoderDesc = recovered.videoDecoderDesc;
       }
     } finally {
@@ -2444,6 +2571,9 @@
 
     checkAbort();
     report(0.98);
+
+    const makeVerify = (chunks, description) => (isStale) =>
+      verifyVideo({ chunks, description, codec: usedCodec, width, height, fps, isStale });
 
     if (pipeline.container === 'mp4') {
       const tMux = performance.now();
@@ -2472,6 +2602,7 @@
         blob: new Blob([mp4Bytes], { type: 'video/mp4' }),
         ext: 'mp4',
         durationSec: totalDuration,
+        verify: makeVerify(normalized.videoChunks, normalized.avcC),
       };
     }
 
@@ -2496,6 +2627,7 @@
       blob: new Blob([webmBytes], { type: 'video/webm' }),
       ext: 'webm',
       durationSec: totalDuration,
+      verify: makeVerify(videoChunks, null),
     };
   }
 

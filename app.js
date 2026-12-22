@@ -374,7 +374,7 @@
     } else if (state.phase === 'video') {
       const post = getActivePostVideo();
       if (post && post.video) {
-        post.video.play().catch(() => {});
+        post.video.play().catch((err) => exportLogger.issue('playback-failed', { err: String(err) }));
       }
     }
     state.isPlaying = true;
@@ -626,6 +626,7 @@
     if (playPromise && typeof playPromise.catch === 'function') {
       playPromise.catch((err) => {
         console.warn('Video playback failed:', err);
+        exportLogger.issue('playback-failed', { err: String(err) });
         if (post.isAfter) {
           state.afterVideoEnded = true;
         } else {
@@ -998,6 +999,10 @@
     let uploadSeq = 0;
     let uploadFails = 0;
     let lastUploadErr = '';
+    let failStreak = 0;
+    let issues = []; // 問題コードの一覧。KV の metadata に載るので、本文を開かず異常を探せる
+    let crumbs = []; // 書き出し前の操作履歴
+    let issueReports = 0;
 
     const makeSessionId = () =>
       `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
@@ -1018,19 +1023,28 @@
     };
 
     const buildPayload = () => {
-      try {
-        return JSON.stringify({
-          sessionId,
-          startedAt,
-          status,
-          safari: isSafariWebKit(),
-          ua: navigator.userAgent || '',
-          config: configSnapshot,
-          seq: uploadSeq,
-          uploadFails,
-          lastUploadErr,
-          lines: lines.length > 360 ? [...lines.slice(0, 40), ...lines.slice(-320)] : lines,
+      const make = (body) => JSON.stringify({
+        sessionId,
+        startedAt,
+        status,
+        safari: isSafariWebKit(),
+        ua: navigator.userAgent || '',
+        config: configSnapshot,
+        seq: uploadSeq,
+        uploadFails,
+        lastUploadErr,
+        issues,
+      lines: body,
         });
+      try {
+        let tail = 320;
+        let payload = make(lines.length > 360 ? [...lines.slice(0, 40), ...lines.slice(-tail)] : lines);
+        // worker は 64KB 超を拒否するので、収まるまで中間の行を落とす
+        while (payload.length > 60000 && tail > 20) {
+          tail = Math.floor(tail / 2);
+          payload = make([...lines.slice(0, 40), ...lines.slice(-tail)]);
+        }
+        return payload;
       } catch (_) {
         return null;
       }
@@ -1044,6 +1058,18 @@
       if (!payload) return;
       dirty = false;
       lastUploadAt = performance.now();
+      const sid = sessionId;
+      // KV は同一キー 1 書き込み/秒のため、定期送信直後の最終ログが弾かれうる。時間を空けて送り直す
+      const onFail = (msg, retry = true) => {
+        if (sid !== sessionId) return;
+        uploadFails += 1;
+        failStreak += 1;
+        lastUploadErr = msg;
+        if (retry && failStreak <= 5) {
+          dirty = true;
+          scheduleUpload();
+        }
+      };
 
       if (useBeacon && navigator.sendBeacon) {
         try {
@@ -1066,16 +1092,10 @@
           keepalive: final && payload.length < 60000,
         })
           .then((res) => {
-            if (!res.ok) {
-              uploadFails += 1;
-              lastUploadErr = `http ${res.status}`;
-            }
+            if (res.ok) failStreak = 0;
+            else onFail(`http ${res.status}`, res.status !== 413);
           })
-          .catch((e) => {
-            uploadFails += 1;
-            lastUploadErr = String(e && e.message ? e.message : e).slice(0, 80);
-            dirty = true;
-          });
+          .catch((e) => onFail(String(e && e.message ? e.message : e).slice(0, 80)));
       } catch (_) {
         // ignore
       }
@@ -1098,6 +1118,7 @@
       const rel = ((now - startAt) / 1000).toFixed(3);
       const extra = data !== undefined ? ` ${safeSerialize(data)}` : '';
       const line = `[+${rel}s] [${area}] ${msg}${extra}`;
+      if (area === 'issue' && !issues.includes(msg) && issues.length < 12) issues.push(msg);
       lines.push(line);
       if (lines.length > 400) {
         lines = [...lines.slice(0, 50), '... (truncated) ...', ...lines.slice(-340)];
@@ -1151,7 +1172,8 @@
         const idleMs = Math.round(performance.now() - lastLogAt);
         if (idleMs >= 2000) {
           status = 'stalled';
-          log('heartbeat', `no log for ${idleMs}ms`, {
+          log('issue', 'stall', {
+            idleMs,
             phase: state.phase,
             isPlaying: state.isPlaying,
             hasMR: Boolean(state.mediaRecorder),
@@ -1165,8 +1187,38 @@
       }, 2000);
     };
 
+    const trace = (msg, data) => {
+      crumbs.push(`${new Date().toISOString().slice(11, 19)} ${msg} ${safeSerialize(data)}`.trim());
+      if (crumbs.length > 30) crumbs.shift();
+    };
+
+    /** 書き出し中はそのセッションに、それ以外は単発レコード（status: issue）として送る */
+    const issue = (code, data) => {
+      if (state.isRecording) {
+        log('issue', code, data);
+        return;
+      }
+      trace(`ISSUE ${code}`, data);
+      // shortcut: 1 ページあたり 10 件まで。同じエラーの連発で KV を埋めないため
+      if (issueReports >= 10 || !/^https?:$/.test(location.protocol)) return;
+      issueReports += 1;
+      fetch('/api/export-log', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: makeSessionId(),
+          startedAt: new Date().toISOString(),
+          status: 'issue',
+          safari: isSafariWebKit(),
+          issues: [code],
+          lines: [...crumbs, `[issue] ${code} ${safeSerialize(data)}`],
+        }),
+      }).catch(() => {});
+    };
+
     const reset = () => {
       stopHeartbeat();
+      if (dirty && sessionId) upload(false, true); // 前回分の未送信ログ（検査結果など）を捨てない
       if (uploadTimer) {
         clearTimeout(uploadTimer);
         uploadTimer = null;
@@ -1182,6 +1234,8 @@
       uploadSeq = 0;
       uploadFails = 0;
       lastUploadErr = '';
+      failStreak = 0;
+      issues = [];
       dirty = false;
       window.__SORT_EXPORT_LOGS__ = lines;
     };
@@ -1194,7 +1248,10 @@
 
     const getText = () => lines.join('\n');
 
-    return { reset, log, setConfig, setStatus, startHeartbeat, stopHeartbeat, flushBeacon, getText };
+    const getSessionId = () => sessionId;
+    const getCrumbs = () => crumbs.slice();
+
+    return { reset, log, trace, issue, setConfig, setStatus, startHeartbeat, stopHeartbeat, flushBeacon, getText, getSessionId, getCrumbs };
   })();
 
   function showExportResult(blob, ext, durationSec) {
@@ -1217,9 +1274,38 @@
     const sizeMB = (blob.size / (1024 * 1024)).toFixed(2);
     exportMeta.textContent = `${ext.toUpperCase()}　${sizeMB} MB　${durationSec.toFixed(1)}s`;
 
+    const sid = exportLogger.getSessionId();
+    exportPreviewVideo.onerror = () => {
+      if (sid !== exportLogger.getSessionId()) return;
+      const err = exportPreviewVideo.error;
+      exportLogger.log('issue', 'preview-error', { code: err ? err.code : null, msg: err ? err.message : '' });
+    };
+    exportPreviewVideo.onloadedmetadata = () => {
+      if (sid !== exportLogger.getSessionId()) return;
+      const dur = exportPreviewVideo.duration;
+      const info = { dur, expected: +durationSec.toFixed(2), size: `${exportPreviewVideo.videoWidth}x${exportPreviewVideo.videoHeight}` };
+      const bad = !exportPreviewVideo.videoWidth || (Number.isFinite(dur) && Math.abs(dur - durationSec) > 0.5 + durationSec * 0.05);
+      exportLogger.log(bad ? 'issue' : 'result', bad ? 'preview-mismatch' : 'preview loaded', info);
+    };
     exportPreviewVideo.src = state.recordingUrl;
     exportCard.classList.remove('hidden');
     exportCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  /** 完成した動画を裏で検査する。結果表示は待たせない */
+  async function verifyExport(verify) {
+    if (!verify) return;
+    const sid = exportLogger.getSessionId();
+    const isStale = () => sid !== exportLogger.getSessionId();
+    exportLogger.log('verify', 'start');
+    try {
+      const res = await verify(isStale);
+      if (isStale()) return;
+      for (const code of res.problems) exportLogger.log('issue', code, res);
+      exportLogger.log('verify', 'done', res);
+    } catch (e) {
+      if (!isStale()) exportLogger.log('issue', 'verify-threw', { err: String(e) });
+    }
   }
 
   function isSafariWebKit() {
@@ -1313,6 +1399,8 @@
         OAC: typeof (window.OfflineAudioContext || window.webkitOfflineAudioContext) !== 'undefined',
       },
     });
+
+    exportLogger.log('env', 'before export', exportLogger.getCrumbs());
 
     // iOS Safari 対策：await より前のクリック同期タイミング内で AudioContext をアンロックする
     const audioCtx = soundEngine.unlockSync();
@@ -1418,6 +1506,7 @@
         if (!state.recordingAborted && result && result.blob) {
           showExportResult(result.blob, result.ext, result.durationSec);
           exportLogger.setStatus('completed', true);
+          verifyExport(result.verify);
         } else {
           exportLogger.setStatus('aborted', true);
         }
@@ -1434,6 +1523,7 @@
           setRecordingUI(false);
           return;
         }
+        exportLogger.log('issue', 'offline-failed', { msg: err ? err.message : String(err), stack: err && err.stack ? String(err.stack).slice(0, 300) : '' });
         exportLogger.setStatus('offline-fallback', true);
         console.warn('Offline WebCodecs export failed, falling back:', err);
       }
@@ -1442,9 +1532,10 @@
     // フォールバック（iOS 17/18 Safari 等 AudioEncoder 非対応環境向け：軽量ビットレート・MP4優先）
     exportLogger.log('mr', 'entering MediaRecorder fallback');
     if (typeof MediaRecorder === 'undefined') {
-      exportLogger.log('mr', 'MediaRecorder undefined -> abort');
+      exportLogger.log('issue', 'unsupported-browser');
       state.isRecording = false;
       exportLogger.stopHeartbeat();
+      exportLogger.setStatus('unsupported', true);
       setRecordingUI(false);
       alert('このブラウザは動画書き出しに対応していません。');
       return;
@@ -1458,6 +1549,7 @@
       exportLogger.log('mr', 'aborted after ensureRunning');
       state.isRecording = false;
       exportLogger.stopHeartbeat();
+      exportLogger.setStatus('aborted', true);
       setRecordingUI(false);
       return;
     }
@@ -1534,6 +1626,7 @@
         setRecordingUI(false);
 
         if (state.recordingAborted || state.recordedChunks.length === 0) {
+          if (!state.recordingAborted) exportLogger.log('issue', 'mr-empty');
           exportLogger.setStatus(state.recordingAborted ? 'aborted' : 'mr-empty', true);
           return;
         }
@@ -1556,7 +1649,7 @@
 
       recorder.onstop = () => completeRecorder('onstop');
       recorder.onerror = (err) => {
-        exportLogger.log('mr', 'recorder.onerror', { err: err && err.error ? String(err.error) : String(err) });
+        exportLogger.log('issue', 'mr-error', { err: err && err.error ? String(err.error) : String(err) });
         console.warn('MediaRecorder error:', err);
         completeRecorder('onerror');
       };
@@ -1575,7 +1668,7 @@
       exportLogger.log('mr', 'startPlayback()');
       startPlayback();
     } catch (recErr) {
-      exportLogger.log('mr', 'MediaRecorder fallback exception', { err: String(recErr) });
+      exportLogger.log('issue', 'mr-exception', { err: String(recErr) });
       console.warn('MediaRecorder fallback failed:', recErr);
       soundEngine.stopRecordingStream();
       state.mediaRecorder = null;
@@ -1603,7 +1696,7 @@
       // Safari 等で onstop が発火しないまま固まるケースの安全タイマー
       if (state.recorderStopTimer) clearTimeout(state.recorderStopTimer);
       state.recorderStopTimer = setTimeout(() => {
-        exportLogger.log('mr', 'onstop 5000ms timeout -> forcing complete');
+        exportLogger.log('issue', 'mr-stop-timeout');
         if (state.completeRecorder) state.completeRecorder('stop-timeout');
       }, 5000);
     } else if (state.completeRecorder) {
@@ -1906,12 +1999,19 @@
     }
   }
 
+  // ファイル名は個人情報になりうるのでログに含めない
+  function fileInfo(file) {
+    return { type: file.type, ext: (file.name.match(/\.(\w{1,8})$/) || [])[1] || '', size: file.size };
+  }
+
   function loadMediaFile(file) {
     if (!file) return;
     if (file.type.startsWith('video/')) {
       loadVideoFile(file);
     } else if (file.type.startsWith('image/')) {
       loadImageFile(file);
+    } else {
+      exportLogger.issue('unsupported-file', fileInfo(file));
     }
   }
 
@@ -1922,6 +2022,7 @@
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
+      exportLogger.trace('image loaded', { ...fileInfo(file), size: `${img.naturalWidth}x${img.naturalHeight}` });
       clearSourceVideo();
       state.sourceImage = img;
       state.sourceLabel = file.name;
@@ -1934,6 +2035,7 @@
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
+      exportLogger.issue('image-load-failed', fileInfo(file));
       alert('画像を読み込めませんでした。');
     };
     img.src = url;
@@ -1954,6 +2056,9 @@
     video.src = url;
 
     let initialized = false;
+    setTimeout(() => {
+      if (!initialized && !video.error) exportLogger.issue('video-load-slow', { ...fileInfo(file), readyState: video.readyState, size: `${video.videoWidth}x${video.videoHeight}` });
+    }, 15000);
 
     const finalizeInitialLoad = () => {
       if (initialized) return;
@@ -1965,6 +2070,8 @@
       video.pause();
 
       const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      exportLogger.trace('video loaded', { ...fileInfo(file), dur: +duration.toFixed(2), size: `${video.videoWidth}x${video.videoHeight}` });
+      if (!duration) exportLogger.issue('video-no-duration', { ...fileInfo(file), dur: String(video.duration) });
 
       video.addEventListener('ended', () => {
         state.videoEnded = true;
@@ -2030,6 +2137,7 @@
       if (!initialized) {
         URL.revokeObjectURL(url);
         imageFileName.textContent = state.sourceLabel || '画像・動画を選ぶ';
+        exportLogger.issue('video-load-failed', { ...fileInfo(file), code: video.error ? video.error.code : null, msg: video.error ? video.error.message : '' });
         alert('動画を読み込めませんでした。');
       }
     }, { once: true });
@@ -2200,6 +2308,7 @@
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
+      exportLogger.issue('image-load-failed', fileInfo(file));
       alert('画像を読み込めませんでした。');
     };
     img.src = url;
@@ -2220,6 +2329,9 @@
     video.src = url;
 
     let initialized = false;
+    setTimeout(() => {
+      if (!initialized && !video.error) exportLogger.issue('video-load-slow', { ...fileInfo(file), readyState: video.readyState, size: `${video.videoWidth}x${video.videoHeight}` });
+    }, 15000);
 
     const finalizeInitialLoad = () => {
       if (initialized) return;
@@ -2231,6 +2343,8 @@
       video.pause();
 
       const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      exportLogger.trace('video loaded', { ...fileInfo(file), dur: +duration.toFixed(2), size: `${video.videoWidth}x${video.videoHeight}` });
+      if (!duration) exportLogger.issue('video-no-duration', { ...fileInfo(file), dur: String(video.duration) });
 
       video.addEventListener('ended', () => {
         state.afterVideoEnded = true;
@@ -2293,6 +2407,7 @@
       if (!initialized) {
         URL.revokeObjectURL(url);
         afterMediaFileName.textContent = state.afterMediaLabel || '切替先を選ぶ';
+        exportLogger.issue('video-load-failed', { ...fileInfo(file), code: video.error ? video.error.code : null, msg: video.error ? video.error.message : '' });
         alert('動画を読み込めませんでした。');
       }
     }, { once: true });
@@ -2322,6 +2437,7 @@
     audioFileName.textContent = `${file.name} を読み込み中`;
     try {
       const info = await soundEngine.loadAudioFile(file);
+      exportLogger.trace('audio loaded', { ...fileInfo(file), dur: +info.duration.toFixed(2) });
       audioFileName.textContent = info.name;
 
       trimStartInput.max = Math.max(0, info.duration - 0.05).toFixed(2);
@@ -2341,6 +2457,7 @@
     } catch (err) {
       console.error(err);
       audioFileName.textContent = '音声を選ぶ';
+      exportLogger.issue('audio-load-failed', { ...fileInfo(file), err: String(err) });
       alert('音声を読み込めませんでした。');
     }
   }
@@ -2436,17 +2553,18 @@
       regenerateShuffle(true);
     });
 
+    soundEngine.onIssue = (code, err) => exportLogger.issue(code, { err: String(err) });
+
     btnExport.addEventListener('click', (e) => {
       if (state.isRecording) {
-        // 押した直後に同じ位置が「中止」に変わるため、iOS の2度タップで誤中止されていた
-        if (!window.confirm('書き出しを中止しますか？')) {
-          exportLogger.log('abort', 'abort tap cancelled by user', { pointerType: e.pointerType || '', sinceStartMs: Math.round(performance.now() - (state.recordingStartedAt || 0)) });
-          return;
-        }
         abortRecording('exportButton', '', e);
       } else {
         startExport();
       }
+    });
+
+    btnDownloadVideo.addEventListener('click', () => {
+      exportLogger.log('result', 'download clicked');
     });
 
     btnCloseExport.addEventListener('click', () => {
@@ -2469,16 +2587,12 @@
       }
     });
     window.addEventListener('error', (e) => {
-      if (state.isRecording) {
-        exportLogger.log('window', 'error', { msg: e.message, file: e.filename, line: e.lineno });
-        exportLogger.setStatus('error', true);
-      }
+      exportLogger.issue('js-error', { msg: e.message, file: e.filename, line: e.lineno });
+      if (state.isRecording) exportLogger.setStatus('error', true);
     });
     window.addEventListener('unhandledrejection', (e) => {
-      if (state.isRecording) {
-        exportLogger.log('window', 'unhandledrejection', { reason: String(e.reason) });
-        exportLogger.setStatus('error', true);
-      }
+      exportLogger.issue('unhandled-rejection', { reason: String(e.reason), stack: e.reason && e.reason.stack ? String(e.reason.stack).slice(0, 300) : '' });
+      if (state.isRecording) exportLogger.setStatus('error', true);
     });
 
     // Canvas click (when empty) & global drop (image or audio)

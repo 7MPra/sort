@@ -26,6 +26,10 @@
       this.sweepNode = null;
     }
 
+    _issue(code, err) {
+      if (this.onIssue) this.onIssue(code, err);
+    }
+
     ensureContext() {
       if (typeof navigator !== 'undefined' && navigator.audioSession) {
         try {
@@ -55,7 +59,7 @@
         this.masterGain.connect(this.mediaDest);
       }
       if (this.ctx.state === 'suspended') {
-        this.ctx.resume().catch(() => {});
+        this.ctx.resume().catch((err) => this._issue('audio-resume-failed', err));
       }
       this._attachPendingVideos();
       return this.ctx;
@@ -76,7 +80,7 @@
         } catch (_) {
           // ignore
         }
-        ctx.resume().catch(() => {});
+        ctx.resume().catch((err) => this._issue('audio-resume-failed', err));
       }
       return ctx;
     }
@@ -119,6 +123,7 @@
           slot.gain = gain;
         } catch (err) {
           console.warn('Video audio routing skipped:', err);
+          this._issue('audio-routing-failed', err);
         }
       }
     }
